@@ -56,6 +56,9 @@ export function createHandsFx(canvas, engine) {
       if (s.pinch > .15 || s.fist > .5) { g.fillStyle = `rgba(255,255,255,${Math.max(s.pinch, s.fist)})`; g.beginPath(); g.arc(px, py, (s.fist > .5 ? 9 : 4.4) * u, 0, 7); g.fill(); }
       else { g.fillStyle = 'rgba(255,255,255,.9)'; g.beginPath(); g.arc(px, py, 2.4 * u, 0, 7); g.fill(); }
       if (s.pulse > .01) { g.shadowBlur = 0; g.strokeStyle = rgb(s.pulse * .8); g.lineWidth = 2 * dpr; g.beginPath(); g.arc(px, py, (14 + (1 - s.pulse) * 38) * u, 0, 7); g.stroke(); }
+      // open palm held still = "clear this tool": show the hold filling up so it is never a surprise
+      const ph = clamp(((hd.palmHold || 0) - .25) / .75, 0, 1);
+      if (ph > 0 && hd.palmOpen) { g.shadowBlur = 0; g.lineWidth = 3 * dpr; g.strokeStyle = 'rgba(255,255,255,.18)'; g.beginPath(); g.arc(px, py, 40 * u, 0, 7); g.stroke(); g.strokeStyle = 'rgba(255,255,255,.95)'; g.beginPath(); g.arc(px, py, 40 * u, -Math.PI / 2, -Math.PI / 2 + ph * Math.PI * 2); g.stroke(); }
       if (hd.pointing) { g.shadowBlur = 0; g.strokeStyle = 'rgba(255,255,255,.75)'; g.lineWidth = 1.5 * dpr; for (let a = 0; a < 4; a++) { const an = a * Math.PI / 2 + Math.PI / 4; g.beginPath(); g.moveTo(px + Math.cos(an) * ringR * 1.3, py + Math.sin(an) * ringR * 1.3); g.lineTo(px + Math.cos(an) * (ringR * 1.3 + 7 * dpr), py + Math.sin(an) * (ringR * 1.3 + 7 * dpr)); g.stroke(); } }
       g.restore();
     }

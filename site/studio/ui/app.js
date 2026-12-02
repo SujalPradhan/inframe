@@ -43,10 +43,13 @@ async function bootEngine(canvas, wantHands, notify) {
     try {
       notify(.1, 'Loading the engine', 'Compiling shaders');
       const [eng, toolsMod] = await Promise.all([import('../engine/engine.js'), import('../tools/index.js')]);
-      const d = toolsMod.default; const list = Array.isArray(d) ? d : (d?.tools || toolsMod.tools || Object.values(toolsMod).filter(x => x && x.id && x.create));
-      if (!list.length) throw new Error('no tools registered');
-      const engine = await eng.createEngine(canvas, { historyFrames: 48, historyWidth: 480, hands: wantHands });
-      notify(.35, 'Engine ready', ''); return { engine, tools: list, mock: false };
+      const list = toolsMod.dock || toolsMod.default;
+      if (!list?.length) throw new Error('no tools registered');
+      const engine = await eng.createEngine(canvas, {
+        historyFrames: 96, historyWidth: 480, hands: wantHands, chainOrder: toolsMod.CHAIN_ORDER,
+        quality: q.get('quality') || 'auto',
+      });
+      notify(.35, 'Engine ready', ''); return { engine, tools: list, chain: toolsMod.chain, mock: false };
     } catch (e) {
       console.warn('[inframe] real engine unavailable, using mock:', e);
       const fresh = canvas.cloneNode(); canvas.replaceWith(fresh); canvas = fresh;
@@ -70,14 +73,15 @@ async function startHands(engine, notify) {
 }
 
 let stageApi = null, wantHands = false, booting = false;
-async function boot(hands) {
+const DEFAULT_CLIP = 'city';   // static camera: every tool reads best on it
+async function boot(hands, { demo = false } = {}) {
   if (booting) return; booting = true; wantHands = hands;
   await show('loading'); setProgress(.04, 'Warming up', 'Preparing the stage…');
   $('#stage').hidden = false;
   try {
     const clipsP = getClips();
     let canvas = $('#view');
-    const { engine, tools, mock } = await bootEngine(canvas, hands, setProgress);
+    const { engine, tools, chain, mock } = await bootEngine(canvas, hands, setProgress);
     const clips = await clipsP;
     let handsOn = false;
     if (hands) {
@@ -85,9 +89,10 @@ async function boot(hands) {
       catch (e) { console.warn('[inframe] camera/hands failed', e); handsOn = false; }
     }
     setProgress(.85, 'Cueing the footage', 'Almost there');
-    const last = clips.findIndex(c => c.id === (q.get('clip') || store.get('clip')));
+    let start = clips.findIndex(c => c.id === (q.get('clip') || (demo ? DEFAULT_CLIP : store.get('clip'))));
+    if (start < 0) start = Math.max(0, clips.findIndex(c => c.id === DEFAULT_CLIP));
     stageApi = createStage({
-      engine, tools, clips, handsMode: handsOn, startClipIndex: Math.max(0, last),
+      engine, tools, chain, clips, handsMode: handsOn, startClipIndex: start, debug: q.has('debug'), demo,
       onEnableHands: async () => {
         try { await startHands(engine, () => {}); stageApi.setHands(true); store.set('mode', 'hands'); stageApi.toast('Hand tracking on'); }
         catch { stageApi.toast('Camera unavailable — staying on mouse'); }
@@ -109,15 +114,20 @@ async function boot(hands) {
 
 // ───────── landing
 const pv = $('#previewVideo');
-pv.src = abs('clips/football/clip.mp4'); pv.play().catch(() => {});
-fetch(abs('clips/clips.json')).then(r => r.json()).then(l => { $('#ambient').style.setProperty('--poster', `url("${abs(l[0].poster)}")`); $('#ambient').classList.add('img'); }).catch(() => {});
+pv.src = abs(`clips/${DEFAULT_CLIP}/clip.mp4`); pv.play().catch(() => {});
+$('#ambient').style.setProperty('--poster', `url("${abs(`clips/${DEFAULT_CLIP}/poster.jpg`)}")`); $('#ambient').classList.add('img');
+if (!forceMock) import('../tools/index.js').then(m => import('./landing.js').then(l => l.buildToolStrip($('#toolStrip'), m.dock, abs))).catch(e => console.warn('[inframe] tool strip', e));
 
 $('#startBtn').onclick = () => show('permission');
-$('#landMouse').onclick = () => boot(false);
+$('#landMouse').onclick = $('#mouseBtn').onclick = () => boot(false);
+$('#navDemo').onclick = $('#demoBtn').onclick = () => boot(false, { demo: true });
 $('#allowCam').onclick = () => boot(true);
 $('#useMouse').onclick = () => boot(false);
 
+// an older default (Matchday) pans; returning visitors who never picked a clip get the static one
+if (!store.get('v3')) { if (store.get('clip') === 'football') store.set('clip', DEFAULT_CLIP); store.set('v3', true); }
 const returning = store.get('visited') && !q.has('landing');
 if (q.has('screen')) { const s = q.get('screen'); if (s === 'permission') show('permission'); else if (s === 'loading') { show('loading'); setProgress(.62, 'Waking up the hand tracker', 'Loading the model'); } }
+else if (q.has('demo')) boot(false, { demo: true });
 else if (returning) boot(store.get('mode') === 'hands');
 else show('landing');

@@ -1,4 +1,4 @@
-# Step into the video — architecture & contracts
+# Inframe — architecture & contracts
 
 Goal: the user's webcam feed is segmented and composited INTO a pre-recorded clip with correct depth
 occlusion. Objects in the clip pass in front of / behind the user. Hand gestures move the user

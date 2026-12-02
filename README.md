@@ -1,8 +1,10 @@
-# Step into the video
+# Inframe
+
+_Step into any video._
 
 Walk into a film clip with your webcam. You are cut out of your camera feed and placed *inside* the scene with real depth occlusion: pass behind a goalpost, in front of a crowd, and steer with a pinch. Everything runs in your browser. Nothing is uploaded.
 
-**Live demo:** https://sujalpradhan.github.io/step-into-the-video/
+**Live demo:** https://sujalpradhan.github.io/inframe/
 
 ## How it works
 

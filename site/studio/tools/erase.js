@@ -276,7 +276,7 @@ export default {
     // key plates, loaded here so the tool can choose between them (the engine only exposes their blend)
     async function loadKeys() {
       const entry = engine.clip;
-      const url = entry && entry.plates;
+      const url = entry && entry.plates && new URL(entry.plates, location.href).href;
       if (!url || keysFor === url) return;
       keysFor = url; keys = null;
       try {

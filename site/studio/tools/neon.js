@@ -192,12 +192,12 @@ export default {
   id: 'neon',
   name: 'Neon',
   icon: ICON,
-  tagline: 'Draw glowing light onto the scene',
+  tagline: 'Draw glowing neon',
   hints: [
-    { gesture: 'pinch-drag', text: 'Pinch & draw neon on the wall. Closer hand = fatter tube' },
-    { gesture: 'roll', text: 'Roll your wrist while drawing to shift the colour' },
-    { gesture: 'two-hand', text: 'Both hands pinched: sweep the line to erase' },
-    { gesture: 'palm', text: 'Hold an open palm to power it all down' },
+    { gesture: 'pinch-drag', text: 'Pinch and draw neon', mouse: 'Drag to draw neon' },
+    { gesture: 'roll', text: 'Roll wrist to shift colour', mouse: 'Each stroke changes colour' },
+    { gesture: 'two-hand', text: 'Pinch both hands to erase', mouse: 'Shift-drag to erase' },
+    { gesture: 'palm', text: 'Hold palm to power down', mouse: 'Press Z to power down' },
   ],
   create(engine, ctx) {
     const W = engine.size.w, H = engine.size.h;

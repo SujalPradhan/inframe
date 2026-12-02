@@ -56,6 +56,7 @@ const IRR_FS = `
 #include common
 ${COMMON_LIGHT}
 uniform float uR0, uBump;
+uniform int uShTaps;   // shadow taps: 6 high, 3 low
 void main() {
   float s; vec3 n = normalAt(vUv, s);
   vec3 P = vec3(vUv.x * uAspect, vUv.y, s * uK);
@@ -76,7 +77,8 @@ void main() {
     float vis = 1.0;
     if (diff > 0.001 && atten > 0.004) {
       for (int j = 0; j < 6; j++) {
-        float t = 0.06 + 0.9 * (float(j) + jit) / 6.0;
+        if (j >= uShTaps) break;
+        float t = 0.06 + 0.9 * (float(j) + jit) / float(uShTaps);
         vec3 q = P + D * t;
         float terr = texture(uNorm, vec2(q.x / uAspect, q.y)).b * uK;
         vis = min(vis, smoothstep(-0.02, 0.05, q.z - terr + 0.025));
@@ -100,6 +102,7 @@ const HALO_FS = `
 #include common
 ${COMMON_LIGHT}
 uniform float uGlow, uTime;
+uniform int uShaftTaps;   // 10 high, 5 low
 uniform sampler2D uInput;
 void main() {
   float s; normalAt(vUv, s);
@@ -124,12 +127,13 @@ void main() {
     // light shafts: march from the pixel to the lamp, count open samples
     float open = 0.0;
     for (int j = 0; j < 10; j++) {
-      float t = (float(j) + jit) / 10.0;
+      if (j >= uShaftTaps) break;
+      float t = (float(j) + jit) / float(uShaftTaps);
       vec2 su = mix(vUv, lu, t);
       float sd = texture(uNorm, su).b;
       open += 1.0 - smoothstep(zl - 0.03, zl + 0.07, sd);
     }
-    open /= 10.0;
+    open /= float(uShaftTaps);
     float shaft = pow(open, 2.2) * (1.0 / (1.0 + pow(r / 0.30, 2.0))) * 0.22;
     float mist = 0.85 + 0.3 * vnoise(vUv * vec2(9.0, 5.0) + vec2(uTime * 0.05, 0.0));
     vec3 c = uLC[i];
@@ -265,12 +269,12 @@ export default {
   id: 'light',
   name: 'Hand Light',
   icon: ICON,
-  tagline: 'Hold a lamp in the dark scene',
+  tagline: 'Shine a lamp in the dark',
   hints: [
-    { gesture: 'palm', text: 'Move an open hand to light the scene; push toward the screen to lift the lamp' },
-    { gesture: 'pinch-drag', text: 'Pinch to drop a light (up to 6); pinch one again to move it' },
-    { gesture: 'roll', text: 'Roll your wrist to change the colour' },
-    { gesture: 'palm', text: 'Hold an open palm to clear the lights' },
+    { gesture: 'palm', text: 'Move open hand to shine', mouse: 'Move mouse to shine' },
+    { gesture: 'pinch-drag', text: 'Pinch to drop a light', mouse: 'Click to drop a light' },
+    { gesture: 'roll', text: 'Roll wrist for colour', mouse: 'Shift-scroll for colour' },
+    { gesture: 'palm', text: 'Hold palm to clear', mouse: 'Press Z to clear' },
   ],
   create(engine, ctx) {
     const params = [
@@ -430,8 +434,8 @@ export default {
           lastNormFrame = c.frameId;
           c.draw(c.program(NORMAL_FS), { uStride: 3.0 }, norm);
         }
-        c.draw(c.program(IRR_FS), { ...common, uR0: P('reach'), uBump: relief }, irr);
-        c.draw(c.program(HALO_FS), { ...common, uGlow: P('glow'), uTime: c.time, uInput: c.input }, halo);
+        c.draw(c.program(IRR_FS), { ...common, uR0: P('reach'), uBump: relief, uShTaps: engine.quality === 'low' ? 3 : 6 }, irr);
+        c.draw(c.program(HALO_FS), { ...common, uGlow: P('glow'), uTime: c.time, uInput: c.input, uShaftTaps: engine.quality === 'low' ? 5 : 10 }, halo);
         c.draw(c.program(COMPOSITE_FS), {
           ...common, uInput: c.input, uIrr: irr.tex, uHalo: halo.tex,
           uDark: P('dark'), uFade: fade, uBright: P("bright") * 1.75, uR0: P('reach'), uBump: relief, uTime: c.time,

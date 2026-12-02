@@ -148,12 +148,12 @@ export default {
   id: 'slice',
   name: 'Depth X-ray',
   icon: ICON,
-  tagline: 'Scan through the scene, layer by layer',
+  tagline: 'Scan the scene by depth',
   hints: [
-    { gesture: 'point', text: 'Raise or lower your hand to scan far to near' },
-    { gesture: 'pinch-drag', text: 'Pinch to lock the slab in colour' },
-    { gesture: 'two-hand', text: 'Spread two hands to thicken the slab' },
-    { gesture: 'palm', text: 'Hold an open palm to clear locks' },
+    { gesture: 'point', text: 'Move hand up and down', mouse: 'Move mouse up and down' },
+    { gesture: 'pinch-drag', text: 'Pinch to lock colour', mouse: 'Click to lock colour' },
+    { gesture: 'two-hand', text: 'Spread hands to thicken', mouse: 'Scroll to thicken' },
+    { gesture: 'palm', text: 'Hold palm to unlock', mouse: 'Press Z to unlock' },
   ],
   create(engine, ctx) {
     const params = [{ id: 'thickness', label: 'Thickness', min: 0.03, max: 0.7, step: 0.005, value: 0.16 }];

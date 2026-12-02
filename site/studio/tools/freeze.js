@@ -151,10 +151,10 @@ export default {
   id: 'freeze',
   name: 'Freeze',
   icon: ICON,
-  tagline: 'Pinch and paint to stop time',
+  tagline: 'Paint to stop time',
   hints: [
-    { gesture: 'pinch-drag', text: 'Pinch & paint to freeze' },
-    { gesture: 'palm', text: 'Hold an open palm to thaw' },
+    { gesture: 'pinch-drag', text: 'Pinch and paint to freeze', mouse: 'Drag to paint a freeze' },
+    { gesture: 'palm', text: 'Hold palm to thaw', mouse: 'Press Z to thaw' },
   ],
   create(engine, ctx) {
     const W = engine.size.w, H = engine.size.h;

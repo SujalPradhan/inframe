@@ -171,11 +171,11 @@ export default {
   id: 'liquify',
   name: 'Liquify',
   icon: ICON,
-  tagline: 'Touch the water and watch it ripple',
+  tagline: 'Stir the water',
   hints: [
-    { gesture: 'palm', text: 'Sweep your open hand across to stir the water' },
-    { gesture: 'pinch-drag', text: 'Pinch-tap to drop a ripple, hold to keep dripping' },
-    { gesture: 'palm', text: 'Hold your palm still to calm the water' },
+    { gesture: 'palm', text: 'Sweep open hand to stir', mouse: 'Move mouse to stir' },
+    { gesture: 'pinch-drag', text: 'Pinch to drop ripples', mouse: 'Click to drop ripples' },
+    { gesture: 'palm', text: 'Hold palm to calm', mouse: 'Press Z to calm' },
   ],
   create(engine, ctx) {
     const W = engine.size.w, H = engine.size.h;

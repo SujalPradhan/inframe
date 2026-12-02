@@ -60,6 +60,7 @@ const BLUR_FS = `
 #include common
 uniform sampler2D uSrc;
 uniform float uR, uHex;
+uniform int uN;   // taps: 40 high, 24 low
 ${COC_GLSL}
 const int N = 40;
 float ign(vec2 p) { return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715)))); }
@@ -72,7 +73,8 @@ void main() {
   vec3 acc = c0.rgb * w0; float wsum = w0, cnt = 0.0;
   float ang0 = ign(gl_FragCoord.xy) * 6.2831853;
   for (int i = 0; i < N; i++) {
-    float r = sqrt((float(i) + 0.5) / float(N));
+    if (i >= uN) break;
+    float r = sqrt((float(i) + 0.5) / float(uN));
     float a = float(i) * 2.39996323 + ang0;
     float hexA = mod(a, PI / 3.0) - PI / 6.0;
     float shape = mix(1.0, 0.8660254 / cos(hexA), uHex);
@@ -192,11 +194,11 @@ export default {
   id: 'focus',
   name: 'Focus Pull',
   icon: ICON,
-  tagline: 'Point at anything to bring it into focus',
+  tagline: 'Point to pull focus',
   hints: [
-    { gesture: 'point', text: 'Point at something to rack focus onto it' },
-    { gesture: 'pinch-drag', text: 'Pinch to lock; move your hand closer or scroll for a wider aperture' },
-    { gesture: 'two-hand', text: 'Spread two hands for more blur; open palm held = reset' },
+    { gesture: 'point', text: 'Point to focus', mouse: 'Hover to focus' },
+    { gesture: 'pinch-drag', text: 'Pinch to lock focus', mouse: 'Click to lock focus' },
+    { gesture: 'two-hand', text: 'Spread hands for blur', mouse: 'Scroll for more blur' },
   ],
   create(engine, ctx) {
     const W = engine.size.w, H = engine.size.h;
@@ -277,7 +279,7 @@ export default {
         c.draw(c.program(DOWN_FS), { uInput: c.input, uDepth: engine.tex.depth }, T.half);
         const R = Math.min(11, 0.6 * 22 * ap * 1.0 + 1.5);
         const shared = { uFocus: T.f[0].tex, uAp: ap, uMini: mini, uFy: fy };
-        c.draw(c.program(BLUR_FS), { ...shared, uSrc: T.half.tex, uR: R, uHex: 0.85 }, T.blur);
+        c.draw(c.program(BLUR_FS), { ...shared, uSrc: T.half.tex, uR: R, uHex: 0.85, uN: engine.quality === 'low' ? 24 : 40 }, T.blur);
         c.draw(c.program(COMPOSITE_FS), {
           ...shared, uInput: c.input, uBlur: T.blur.tex, uFade: fade, uPeak: peak,
         });

@@ -189,12 +189,12 @@ export default {
   id: 'timewarp',
   name: 'Rewind',
   icon: ICON,
-  tagline: 'Paint with the past, dial time itself',
+  tagline: 'Paint with the past',
   hints: [
-    { gesture: 'pinch-drag', text: 'Pinch & paint a region that runs in the past (reach nearer = further back)' },
-    { gesture: 'roll', text: 'Open palm, roll your wrist like a dial to scrub time (mouse: ctrl or shift + wheel)' },
-    { gesture: 'two-hand', text: 'Two hands: spread = slow motion, together = fast' },
-    { gesture: 'swipe', text: 'Swipe up for echo trails, down to turn them off. Hold a palm to clear' },
+    { gesture: 'pinch-drag', text: 'Pinch to paint the past', mouse: 'Drag to paint the past' },
+    { gesture: 'roll', text: 'Roll palm to scrub time', mouse: 'Shift-scroll to scrub time' },
+    { gesture: 'two-hand', text: 'Spread hands for slow-mo', mouse: 'Shift-drag for slow-mo' },
+    { gesture: 'swipe', text: 'Swipe up for echo trails', mouse: 'Use the Echo slider' },
   ],
   create(engine, ctx) {
     MAX_DELAY_S = Math.max(0.5, (engine.history.layers - 3) / ((engine.motion && engine.motion.fps) || 25));

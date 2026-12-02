@@ -165,11 +165,11 @@ export default {
   id: 'parallax',
   name: 'Look Around',
   icon: ICON,
-  tagline: 'Move your hand to peek around inside the clip',
+  tagline: 'Peek around inside',
   hints: [
-    { gesture: 'point', text: 'Move your hand to look around' },
-    { gesture: 'pinch-drag', text: 'Pinch & push or pull to dolly' },
-    { gesture: 'palm', text: 'Hold an open palm to recentre' },
+    { gesture: 'point', text: 'Move hand to look', mouse: 'Move mouse to look' },
+    { gesture: 'pinch-drag', text: 'Pinch and push to dolly', mouse: 'Scroll to dolly' },
+    { gesture: 'palm', text: 'Hold palm to recentre', mouse: 'Press Z to recentre' },
   ],
   create(engine, ctx) {
     const params = [
@@ -283,7 +283,8 @@ export default {
         const zoomD = 1 / Math.max(0.35, 1 - (dolly > 0 ? dolly * pivot : -dolly * (1 - pivot)));
         const zoom = (1 + shift * 2.1 + 0.004) * zoomD;
         const shiftPx = (Math.hypot(off[0], off[1]) + Math.abs(dolly) * 0.9) * 540;
-        const steps = clamp(Math.ceil(shiftPx / 1.4), 6, 48);
+        const low = engine.quality === 'low';
+        const steps = clamp(Math.ceil(shiftPx / (low ? 2.6 : 1.4)), low ? 4 : 6, low ? 24 : 48);
         c.draw(c.program(VIEW_FS), {
           uInput: c.input, uPrep: prep.tex, uOff: off, uPivot: pivot, uDolly: dolly, uZoom: zoom,
           uSteps: steps, uAspect: c.size.w / c.size.h, uEngage: cam.e, uFade: 1,

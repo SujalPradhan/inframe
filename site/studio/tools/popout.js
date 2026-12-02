@@ -16,6 +16,7 @@ const LW = 320, LH = 180;          // selection grid
 const RW = 960, RH = 540;          // refined subject mask (full-res, guided by the frame)
 const FW = 256, FH = 144;          // fill statistics (pull-push)
 const STEPS = [64, 32, 16, 8, 4, 2, 1, 16, 8, 4, 2, 1, 1];
+const STEPS_LOW = [64, 16, 4, 1, 16, 4, 1];   // engine.quality === 'low': fewer flood-fill passes
 
 // seed: (u, v, depth, -) in GL uv. mode 0 = set from a point, 1 = track the selection's centroid
 const SEED_FS = `
@@ -381,11 +382,11 @@ export default {
   id: 'popout',
   name: 'Pop Out',
   icon: ICON,
-  tagline: 'Grab someone and pull them out of the frame',
+  tagline: 'Pull people off the screen',
   hints: [
-    { gesture: 'pinch-drag', text: 'Pinch a subject & pull toward you' },
-    { gesture: 'two-hand', text: 'Two hands: make it bigger' },
-    { gesture: 'palm', text: 'Open palm: drop it back' },
+    { gesture: 'pinch-drag', text: 'Pinch and pull toward you', mouse: 'Drag out; scroll to pull' },
+    { gesture: 'two-hand', text: 'Spread hands to enlarge', mouse: 'Shift-drag to enlarge' },
+    { gesture: 'palm', text: 'Hold palm to drop back', mouse: 'Press Z to drop back' },
   ],
   create(engine, ctx) {
     const W = engine.size.w, H = engine.size.h, AR = W / H;
@@ -445,7 +446,7 @@ export default {
       let a = T.mask, b = T.flood[0] === T.mask ? T.flood[1] : T.flood[0];
       c.draw(prog, { uPrev: a.tex, uAllowed: T.prepE.tex, uSeed: T.seed[0].tex, uStep: 1, uTexel: [1 / LW, 1 / LH], uInit: 1, uKeep: 0.8 }, b);
       [a, b] = [b, a];
-      for (const st of STEPS) {
+      for (const st of (engine.quality === 'low' ? STEPS_LOW : STEPS)) {
         c.draw(prog, { uPrev: a.tex, uAllowed: T.prepE.tex, uSeed: T.seed[0].tex, uStep: st, uTexel: [1 / LW, 1 / LH], uInit: 0 }, b);
         [a, b] = [b, a];
       }

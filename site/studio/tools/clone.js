@@ -443,11 +443,11 @@ export default {
   id: 'clone',
   name: 'Clone',
   icon: ICON,
-  tagline: 'Peel off a live copy and place it anywhere',
+  tagline: 'Pull a live copy anywhere',
   hints: [
-    { gesture: 'pinch-drag', text: 'Pinch a player or thing and drag a live copy out' },
-    { gesture: 'two-hand', text: 'Spread two hands (or wheel) to change the pick-up radius' },
-    { gesture: 'palm', text: 'Hold an open palm to dust them all away' },
+    { gesture: 'pinch-drag', text: 'Pinch and drag a copy', mouse: 'Drag to pull a copy' },
+    { gesture: 'two-hand', text: 'Spread hands to resize', mouse: 'Scroll to resize' },
+    { gesture: 'palm', text: 'Hold palm to clear', mouse: 'Press Z to clear' },
   ],
   create(engine, ctx) {
     const W = engine.size.w, H = engine.size.h;
@@ -599,7 +599,6 @@ export default {
         else if (ev.type === 'twohand-move') p.value = Math.round(clamp(sizeAtTwo * ev.scale, p.min, p.max));
       },
       isActiveLayer() { return clones.some((c) => c.used); },
-      get _debug() { return { state, atlas, clones, mapAt, rowBuf }; },
       render(c) {
         if (!clones.some((x) => x.used)) { c.copy(c.input, c.output); return; }
         ensure();

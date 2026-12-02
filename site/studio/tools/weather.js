@@ -331,11 +331,11 @@ export default {
   id: 'weather',
   name: 'Weather',
   icon: ICON,
-  tagline: 'Command the sky with your hand',
+  tagline: 'Summon rain, snow, fog',
   hints: [
-    { gesture: 'swipe', text: 'Open-palm swipe down for rain, up for snow' },
-    { gesture: 'pinch-drag', text: 'Pinch & drag to roll fog in; wave to blow it away' },
-    { gesture: 'palm', text: 'Raise your hand for more, lean it to steer the wind; hold still to clear' },
+    { gesture: 'swipe', text: 'Swipe down rain, up snow', mouse: 'Flick down rain, up snow' },
+    { gesture: 'pinch-drag', text: 'Pinch to paint fog', mouse: 'Drag to paint; wiggle clears' },
+    { gesture: 'palm', text: 'Hold palm to clear sky', mouse: 'Press Z to clear sky' },
   ],
   create(engine, ctx) {
     const params = [
@@ -353,7 +353,7 @@ export default {
     let TR = 0, TS = 0, windAcc = 0;
     let accUsed = false, fogAny = false, fogWipeUntil = 0, wipeFlash = 0;
     let painting = false, lastRadius = 70, pulse = 0, sizeAtTwohand = 150;
-    let clearing = 0, started = false, lastSwipe = -1e9, heightLock = 0;
+    let lastRev = -1e9, clearing = 0, started = false, lastSwipe = -1e9, heightLock = 0;
     let lastSurfFrame = -1, lastSurfFrameIdx = 0, lastSurfT = 0, seed = 0;
     const hist = {};            // per-hand velocity + wave tracking
 
@@ -394,7 +394,7 @@ export default {
     function waveFeed(s, free, vx, vy, t) {
       if (free && Math.abs(vx) > 1.25 && Math.abs(vx) > Math.abs(vy) * 1.2) {
         const sg = Math.sign(vx);
-        if (sg !== s.sign) { if (s.sign !== 0) s.revs.push(t); s.sign = sg; }
+        if (sg !== s.sign) { if (s.sign !== 0) { s.revs.push(t); lastRev = t; } s.sign = sg; }
       }
       s.revs = s.revs.filter((x) => t - x < 1.0);
       if (s.revs.length >= 3 && t > fogWipeUntil - 1.0) { s.revs.length = 0; wipeFog(); }
@@ -484,7 +484,8 @@ export default {
         } else if (ev.type === 'twohand-start') sizeAtTwohand = P('size').value;
         else if (ev.type === 'twohand-move') { const p = P('size'); p.value = Math.round(clamp(sizeAtTwohand * ev.scale, p.min, p.max)); }
       },
-      get _debug() { return { surf, rain: P('rain').value, snow: P('snow').value, fog: P('fog').value, rainE, snowE, accUsed, fogAny, fogWipeUntil, mouseS, windE, intE }; },
+      // waving (or painting fog) must not flip tools: the UI asks ~0.45 s after a left/right swipe
+      capturesSwipe() { return painting || now() - lastRev < 0.9; },
       isActiveLayer() {
         return clearing > 0 || P('rain').value > 0.003 || P('snow').value > 0.003 || P('fog').value > 0.003
           || rainE > 0.003 || snowE > 0.003 || accUsed || fogAny;

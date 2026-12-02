@@ -313,12 +313,12 @@ export default {
   id: 'grade',
   name: 'Day / Night',
   icon: ICON,
-  tagline: 'Turn the clock on the whole scene',
+  tagline: 'Turn the clock',
   hints: [
-    { gesture: 'two-hand', text: 'Rotate two hands to turn the clock' },
-    { gesture: 'pinch-drag', text: 'Or pinch and drag sideways' },
-    { gesture: 'roll', text: 'Roll an open hand, or scroll, to fine-tune' },
-    { gesture: 'palm', text: 'Hold an open palm to go back to day' },
+    { gesture: 'two-hand', text: 'Rotate two hands for time', mouse: 'Shift-drag up or down' },
+    { gesture: 'pinch-drag', text: 'Pinch and drag sideways', mouse: 'Drag sideways' },
+    { gesture: 'roll', text: 'Roll palm to fine-tune', mouse: 'Scroll to fine-tune' },
+    { gesture: 'palm', text: 'Hold palm for daylight', mouse: 'Press Z for daylight' },
   ],
   create(engine, ctx) {
     const W = engine.size.w, H = engine.size.h;
@@ -400,7 +400,8 @@ export default {
           c.draw(c.program(SKYCLOSE_FS), { uSrc: T.sa.tex, uTexel: tx }, T.sb);
           let from = T.sb, to = T.sa;
           const scan = c.program(SKYFLOOD_FS);
-          for (let round = 0; round < 6; round++) {
+          const rounds = engine.quality === 'low' ? 3 : 6;   // sky flood passes: halved when the engine is struggling
+          for (let round = 0; round < rounds; round++) {
             for (const k of [24, 12, 6, 3, 1]) {
               c.draw(scan, { uSrc: from.tex, uStep: [k * tx[0], k * tx[1]], uLong: k > 2 ? 1 : 0 }, to);
               [from, to] = [to, from];

@@ -216,11 +216,11 @@ export default {
   id: 'lens',
   name: 'Lens',
   icon: ICON,
-  tagline: 'A glass loupe that follows your hand',
+  tagline: 'Hold up a glass loupe',
   hints: [
-    { gesture: 'pinch-drag', text: 'Pinch to hold the loupe, let go and it fades' },
-    { gesture: 'two-hand', text: 'Spread two hands (or scroll) to zoom 1.5x to 4x' },
-    { gesture: 'palm', text: 'Pinch again to recall it right at your hand' },
+    { gesture: 'pinch-drag', text: 'Pinch to hold the loupe', mouse: 'Hold click for loupe' },
+    { gesture: 'two-hand', text: 'Spread hands to zoom', mouse: 'Scroll to zoom' },
+    { gesture: 'palm', text: 'Hold palm to dismiss', mouse: 'Press Z to dismiss' },
   ],
   create(engine, ctx) {
     const W = engine.size.w, H = engine.size.h;

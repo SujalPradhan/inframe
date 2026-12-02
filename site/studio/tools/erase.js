@@ -247,10 +247,10 @@ export default {
   id: 'erase',
   name: 'Vanish',
   icon: ICON,
-  tagline: 'Rub out anything that moves',
+  tagline: 'Rub out anything moving',
   hints: [
-    { gesture: 'pinch-drag', text: 'Pinch & scrub over a mover' },
-    { gesture: 'palm', text: 'Hold an open palm to bring it back' },
+    { gesture: 'pinch-drag', text: 'Pinch and scrub movers', mouse: 'Drag over movers' },
+    { gesture: 'palm', text: 'Hold palm to restore', mouse: 'Press Z to restore' },
   ],
   create(engine, ctx) {
     const params = [{ id: 'size', label: 'Brush', min: 20, max: 260, step: 1, value: 80 }];
@@ -343,7 +343,6 @@ export default {
         else if (ev.type === 'twohand-move') p.value = Math.round(Math.max(p.min, Math.min(p.max, sizeAtTwohand * ev.scale)));
       },
       isActiveLayer() { return used; },
-      get _debug() { return { mask, prog, statA, statB }; },
       render(c) {
         const t = now();
         let fade = 1;
@@ -361,7 +360,7 @@ export default {
         const cleanTex = buildClean(c);
         const px = [1 / mask.w, 1 / mask.h];
         c.draw(c.program(DIFF_FS), { uInput: c.input, uClean: cleanTex, uPx: px }, diff);
-        for (let k = 0; k < 2; k++) {
+        for (let k = 0, kn = engine.quality === 'low' ? 1 : 2; k < kn; k++) {
           c.draw(c.program(REACH_FS), { uPrev: reach[0].tex, uDiff: diff.tex, uMask: mask.tex, uProg: prog[0].tex, uMM: mm, uPx: px, uGrow: 1 }, reach[1]);
           reach.reverse();
         }

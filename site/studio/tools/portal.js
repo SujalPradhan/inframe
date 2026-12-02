@@ -224,13 +224,13 @@ export default {
   id: 'portal',
   name: 'Portal',
   icon: ICON,
-  tagline: 'Draw a loop in the air to open a door to another clip',
+  tagline: 'Draw a loop, open a door',
   hints: [
-    { gesture: 'pinch-drag', text: 'Pinch & draw a loop to open a portal' },
-    { gesture: 'pinch-drag', text: 'Pinch inside a portal and drag to move it' },
-    { gesture: 'two-hand', text: 'Spread two hands to resize it' },
-    { gesture: 'roll', text: 'Roll your wrist to change what it shows' },
-    { gesture: 'palm', text: 'Hold an open palm to close the portals' },
+    { gesture: 'pinch-drag', text: 'Pinch and draw a loop', mouse: 'Drag a loop to open' },
+    { gesture: 'pinch-drag', text: 'Pinch a portal to move', mouse: 'Drag a portal to move' },
+    { gesture: 'two-hand', text: 'Spread hands to resize', mouse: 'Scroll to resize' },
+    { gesture: 'roll', text: 'Roll wrist to switch scene', mouse: 'Shift-scroll switches scene' },
+    { gesture: 'palm', text: 'Hold palm to close', mouse: 'Press Z to close' },
   ],
   create(engine, ctx) {
     const gl = ctx.gl;

@@ -2,23 +2,28 @@
 // moves with it: near things slide against far things using the clip's depth, so you can peek around
 // people and corners. Pinch and push/pull (or scroll) to dolly in and out. Let go and it springs home.
 //
-// Rendering is one screen-space pass (plus a tiny half-res prep): for every output pixel we march the
-// camera ray through the depth "height field" from near to far (parallax-occlusion style), so near
-// surfaces correctly occlude far ones. Where the march hits a depth cliff the source gets stretched; we
+// Rendering is one screen-space pass (plus a prep pass, only when the video frame changes): for every
+// output pixel we march the camera ray through the depth "height field" from near to far
+// (parallax-occlusion style), then bisect the crossing so the hit is sub-step exact (no stair-stepped
+// silhouettes), so near surfaces correctly occlude far ones. The prep is full res and half-float: the
+// 8-bit depth is smoothed into 16 bits so gentle slopes do not terrace, and every lookup in the march
+// uses an explicit LOD (implicit derivatives in a divergent loop are undefined on real GPUs). Where the march hits a depth cliff the source gets stretched; we
 // detect that from the screen-space Jacobian of the lookup and fill those disocclusions from the clean
 // plate (engine.tex.plate), sampled through a "background depth" (near objects eroded away).
 import { brushRadius } from '../engine/brush.js';
 
-const PREP_W = 480, PREP_H = 270;
+const PREP_W = 960, PREP_H = 540;
 
-// r = smoothed depth, g = background depth (near objects eroded: min over a wide ring), mipmapped
+// r = smoothed depth (16-bit, so the 8-bit source's terraces become ramps), g = background depth (near
+// objects eroded: min over a wide ring), mipmapped
 const PREP_FS = `
 uniform sampler2D uDepth;
 uniform vec2 uTexel;          // full-res texel
 void main() {
   vec2 t = uTexel;
-  float d = (texture(uDepth, vUv + t * vec2(-0.75, -0.75)).r + texture(uDepth, vUv + t * vec2(0.75, -0.75)).r +
-             texture(uDepth, vUv + t * vec2(-0.75, 0.75)).r + texture(uDepth, vUv + t * vec2(0.75, 0.75)).r) * 0.25;
+  // bilinear taps between texels: a ~3x3 tent, enough to turn 8-bit steps into slopes without rounding cliffs
+  float d = (texture(uDepth, vUv + t * vec2(-0.5, -0.5)).r + texture(uDepth, vUv + t * vec2(0.5, -0.5)).r +
+             texture(uDepth, vUv + t * vec2(-0.5, 0.5)).r + texture(uDepth, vUv + t * vec2(0.5, 0.5)).r) * 0.25;
   float g = d;
   for (int i = 0; i < 10; i++) {
     float a = float(i) * 0.6283185 + 0.3;
@@ -51,7 +56,7 @@ vec2 inv(vec2 q, float z) {
   vec2 pp = ((q - 0.5) * a + uOff * (z - uPivot)) / S;
   return pp / a + 0.5;
 }
-float D(vec2 p) { return texture(uPrep, p).r; }
+float D(vec2 p) { return textureLod(uPrep, p, 0.0).r; }
 
 void main() {
   // march from the nearest layer to the farthest: first layer the surface reaches is what we see
@@ -61,36 +66,43 @@ void main() {
   if (hPrev > 0.0) {
     float dz = 1.0 / float(uSteps);
     zHit = 0.0;
+    float zA = -1.0, zB = 0.0;
     for (int i = 1; i <= 64; i++) {
       if (i > uSteps) break;
       float z = 1.0 - float(i) * dz;
       float h = z - D(inv(vUv, z));
-      if (h <= 0.0) {
-        zHit = mix(zPrev, z, hPrev / max(hPrev - h, 1e-5));
-        // one secant refinement
-        float hm = zHit - D(inv(vUv, zHit));
-        if (hm > 0.0) zHit = mix(zHit, z, hm / max(hm - h, 1e-5));
-        else zHit = mix(zPrev, zHit, hPrev / max(hPrev - hm, 1e-5));
-        break;
-      }
+      if (h <= 0.0) { zA = zPrev; zB = z; break; }
       zPrev = z; hPrev = h;
+    }
+    if (zA >= 0.0) {
+      // binary search of the crossing inside the step (above: zA, below: zB), then a final secant
+      for (int k = 0; k < 6; k++) {
+        float zm = 0.5 * (zA + zB);
+        if (zm - D(inv(vUv, zm)) > 0.0) zA = zm; else zB = zm;
+      }
+      float ha = zA - D(inv(vUv, zA)), hb = zB - D(inv(vUv, zB));
+      zHit = mix(zA, zB, clamp(ha / max(ha - hb, 1e-6), 0.0, 1.0));
     }
   }
   vec2 p = inv(vUv, zHit);
-  vec3 col = texture(uInput, clamp(p, 0.0, 1.0)).rgb;
+  vec3 col = textureLod(uInput, clamp(p, 0.0, 1.0), 0.0).rgb;
 
   // disocclusion: analytic area ratio of the forward map q(p) = p*S(D) - off*(D - pivot) at the hit.
   // Ratio >> 1 means one source pixel is smeared over many output pixels (a depth cliff opening up).
   vec2 a = vec2(uAspect, 1.0);
-  vec2 e = vec2(1.5 / 480.0, 1.5 / 270.0);
-  vec2 g = vec2(D(p + vec2(e.x, 0.0)) - D(p - vec2(e.x, 0.0)), D(p + vec2(0.0, e.y)) - D(p - vec2(0.0, e.y))) / (2.0 * e * a);
+  // gradients from mip 1 (2x2 averaged): one noisy depth texel on a thin trunk no longer flips the hole test
+  vec2 e = vec2(3.0 / 960.0, 3.0 / 540.0);
+  float gx1 = textureLod(uPrep, p + vec2(e.x, 0.0), 1.0).r, gx0 = textureLod(uPrep, p - vec2(e.x, 0.0), 1.0).r;
+  float gy1 = textureLod(uPrep, p + vec2(0.0, e.y), 1.0).r, gy0 = textureLod(uPrep, p - vec2(0.0, e.y), 1.0).r;
+  vec2 g = vec2(gx1 - gx0, gy1 - gy0) / (2.0 * e * a);
   float S = uZoom * (1.0 + uDolly * (zHit - uPivot));
   vec2 pp = (p - 0.5) * a;
   float ratio = 1.0 + dot(pp * uZoom * uDolly - uOff, g) / S;
   // edge-stretch detector: a steep depth cliff under the hit that the camera shift is opening up also counts,
   // even when the analytic ratio is only mildly > 1 (the thin smeared fringes next to people)
-  float cliff = max(abs(D(p + vec2(e.x, 0.0)) - D(p - vec2(e.x, 0.0))), abs(D(p + vec2(0.0, e.y)) - D(p - vec2(0.0, e.y))));
-  float hole = max(smoothstep(1.18, 1.9, ratio), smoothstep(0.035, 0.09, cliff) * smoothstep(1.02, 1.3, ratio));
+  float cliff = max(abs(gx1 - gx0), abs(gy1 - gy0));
+  float hole = max(smoothstep(1.15, 2.1, ratio), smoothstep(0.035, 0.11, cliff) * smoothstep(1.02, 1.4, ratio));
+  hole = hole * hole * (3.0 - 2.0 * hole);
   if (hole > 0.001) {
     // background depth (near things eroded), fixed-point solve for where the far surface lands
     float zb = textureLod(uPrep, vUv, 2.0).g;
@@ -98,8 +110,8 @@ void main() {
     for (int k = 0; k < 3; k++) { pb = inv(vUv, zb); zb = textureLod(uPrep, clamp(pb, 0.0, 1.0), 2.0).g; }
     pb = clamp(inv(vUv, zb), 0.0, 1.0);
     // if the live frame shows background there, use it (exact match); otherwise the clean plate
-    float occ = smoothstep(0.05, 0.14, D(pb) - zb);
-    vec3 fill = mix(texture(uInput, pb).rgb, texture(uPlate, pb).rgb, occ);
+    float occ = smoothstep(0.05, 0.14, textureLod(uPrep, pb, 1.0).r - zb);
+    vec3 fill = mix(textureLod(uInput, pb, 0.0).rgb, textureLod(uPlate, pb, 0.0).rgb, occ);
     col = mix(col, fill, hole);
   }
 
@@ -178,7 +190,7 @@ export default {
       { id: 'idle', label: 'Idle drift', min: 0, max: 100, step: 1, value: 45 },
     ];
     const P = (id) => params.find((p) => p.id === id).value;
-    let prep = null;
+    let prep = null, prepFid = -1;
     const now = () => performance.now() / 1000;
 
     // camera state (springs)
@@ -189,7 +201,7 @@ export default {
 
     function ensure() {
       if (prep) return;
-      prep = ctx.target(PREP_W, PREP_H, { format: 'rgba8', mipmap: true });
+      prep = ctx.target(PREP_W, PREP_H, { format: 'rgba16f', mipmap: true });
     }
 
     function handOffset(h) {
@@ -271,8 +283,11 @@ export default {
         updateTargets(t, dt);
         spring(dt);
         if (isHome() && cam.e < 0.01) { c.copy(c.input, c.output); return; }
-        c.draw(c.program(PREP_FS), { uTexel: [1 / c.size.w, 1 / c.size.h] }, prep);
-        prep.mips();
+        if (prepFid !== engine.frameId) {   // depth only changes with the video frame
+          prepFid = engine.frameId;
+          c.draw(c.program(PREP_FS), { uDepth: engine.tex.depth, uTexel: [1 / c.size.w, 1 / c.size.h] }, prep);
+          prep.mips();
+        }
         const amt = 0.085 * (P('depth') / 60) * 1.12;
         const off = [cam.x * amt, -cam.y * amt];
         const pivot = clamp(P('pivot') / 100, 0, 1);
@@ -283,8 +298,8 @@ export default {
         const zoomD = 1 / Math.max(0.35, 1 - (dolly > 0 ? dolly * pivot : -dolly * (1 - pivot)));
         const zoom = (1 + shift * 2.1 + 0.004) * zoomD;
         const shiftPx = (Math.hypot(off[0], off[1]) + Math.abs(dolly) * 0.9) * 540;
-        const low = engine.quality === 'low';
-        const steps = clamp(Math.ceil(shiftPx / (low ? 2.6 : 1.4)), low ? 4 : 6, low ? 24 : 48);
+        const low = engine.quality === 'low';   // the bisection makes the hit exact, so the linear march can be coarse
+        const steps = clamp(Math.ceil(shiftPx / (low ? 3.0 : 2.0)), low ? 4 : 6, low ? 24 : 40);
         c.draw(c.program(VIEW_FS), {
           uInput: c.input, uPrep: prep.tex, uOff: off, uPivot: pivot, uDolly: dolly, uZoom: zoom,
           uSteps: steps, uAspect: c.size.w / c.size.h, uEngage: cam.e, uFade: 1,
@@ -303,7 +318,7 @@ export default {
         }, c.output, { blend: 'alpha' });
       },
       reset() { grab = null; wheelDolly = 0; parked = active ? { x: engine.input.primary?.x ?? 0.5, y: engine.input.primary?.y ?? 0.5 } : null; lastInput = now(); },
-      onClip() { lastInput = now(); },
+      onClip() { lastInput = now(); prepFid = -1; },
       dispose() {},
     };
     return inst;

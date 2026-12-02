@@ -7,7 +7,11 @@
 //    If nothing moves there (a bench, a car) it falls back to the depth band alone.
 //  - a tiny tracker (16x1 float texture, updated on every new video frame) follows the centroid of
 //    that matte, so the clone repeats whatever the original does, from wherever you put it.
-//  - each clone's window of the current frame is cut out into an atlas tile with a soft matte;
+//  - each clone's window of the current frame is cut out into an atlas tile with a soft matte. The
+//    raw matte ("in the depth band AND (differs from the plate OR sticks out of the ground)") is then
+//    flood-filled from the tracked centre at half res, so only ONE connected component (the thing you
+//    grabbed) survives: stray fragments (a moving mic stand, someone else's jacket) are dropped. If the
+//    flood finds nothing (seed in a gap), the raw matte is used as a fallback;
 //    the composite pass pastes the tiles with perspective scale (depth at the destination vs the
 //    source, coarse ground-depth map read once on pinch-down), a soft contact shadow, and
 //    occlusion by scene pixels nearer than the clone.
@@ -24,7 +28,7 @@ const vec2 VID = vec2(960.0, 540.0);
 const float TILE = 320.0;
 uniform sampler2D uFrame, uDepth, uPlate;
 // depth values are small and compressed (people ~0.15, trees ~0.04, near ground ~1): compare in log space
-float dBand(float d, float d0) { return 1.0 - smoothstep(0.30, 0.65, abs(log((d + 0.03) / (d0 + 0.03)))); }
+float dBand(float d, float d0) { return 1.0 - smoothstep(0.38, 0.80, abs(log((d + 0.03) / (d0 + 0.03)))); }
 // how far a pixel sticks out of the ground/background at its own image row (uRow = farthest depth per row)
 uniform sampler2D uRow;
 float stick(vec2 uv, float d) {
@@ -67,8 +71,9 @@ void main() {
   vec4 A = texelFetch(uPrev, ivec2(4 * i, 0), 0);
   vec4 B = texelFetch(uPrev, ivec2(4 * i + 1, 0), 0);
   vec4 E = texelFetch(uPrev, ivec2(4 * i + 2, 0), 0);
+  vec4 X = texelFetch(uPrev, ivec2(4 * i + 3, 0), 0);
   vec4 par = uPar[i];
-  if (par.y < 0.5 || which == 3) { outColor = which == 0 ? A : (which == 1 ? B : E); return; }
+  if (par.y < 0.5) { outColor = which == 0 ? A : (which == 1 ? B : (which == 2 ? E : X)); return; }
   float R = par.x;
   vec2 c = A.xy; float d0 = A.z; float mode = B.z;
   bool fresh = par.z > 0.5 && par.z < 1.5;
@@ -114,35 +119,39 @@ void main() {
   }
   c = clamp(c, vec2(-0.3), vec2(1.3));
   float covS = fresh ? cov : mix(A.w, cov, 0.5);
-  // vertical extent of the blob (top / bottom of the person) from three columns, walking out from the centre
-  float topE = 0.0, botE = 0.0;
-  for (int dir = 0; dir < 2; dir++) {
+  // extent of the blob (top / bottom of the person, and sideways for wide things like cars) from three
+  // parallel lines, walking out from the centre
+  float topE = 0.0, botE = 0.0, sideE = 0.0;
+  for (int dir = 0; dir < 4; dir++) {
     float ext = 0.0; int gap = 0;
-    float sg = dir == 0 ? 1.0 : -1.0;
+    float sg = (dir == 0 || dir == 2) ? 1.0 : -1.0;
     for (int st = 0; st < 90; st++) {
       float dist = float(st) * 5.0;
       if (dist > 2.3 * R) break;
       float t = 0.0;
       for (int cx = -1; cx <= 1; cx++) {
-        vec2 uv = xform(Mi, c + vec2(float(cx) * 0.2 * R, sg * dist) / VID);
+        vec2 o = dir < 2 ? vec2(float(cx) * 0.2 * R, sg * dist) : vec2(sg * dist, float(cx) * 0.25 * R);
+        vec2 uv = xform(Mi, c + o / VID);
         float d = texture(uDepth, uv).r;
         float dm = dBand(d, d0);
         float df = difStep(difAt(uv));
-        float mm = dm * max(stick(uv, d) * mix(0.3 + 0.7 * df, 1.0, mode), 0.9 * df) * inside01(uv);
+        float mm = dm * max(stick(uv, d) * mix(0.55 + 0.45 * df, 1.0, mode), 0.9 * df) * inside01(uv);
         t = max(t, mm);
       }
       if (t > 0.4) { ext = dist; gap = 0; } else if (++gap > 7) break;
     }
-    if (dir == 0) topE = ext; else botE = ext;
+    if (dir == 0) topE = ext; else if (dir == 1) botE = ext; else sideE = max(sideE, ext);
   }
   topE = clamp(topE + 0.08 * R + 6.0, 0.45 * R, 2.3 * R);
   botE = clamp(botE + 0.08 * R + 6.0, 0.45 * R, 2.3 * R);
-  if (fresh) E = vec4(0.0, 0.0, topE, botE);
-  else { E.z = mix(E.z, topE, 0.3); E.w = mix(E.w, botE, 0.3); }
-  E.x = max(E.z + E.w, 1.2 * R) * 1.06;     // square window side (px)
+  sideE = clamp(sideE + 0.08 * R + 6.0, 0.45 * R, 2.3 * R);
+  if (fresh) { E = vec4(0.0, 0.0, topE, botE); X = vec4(sideE, 0.0, 0.0, 0.0); }
+  else { E.z = mix(E.z, topE, 0.3); E.w = mix(E.w, botE, 0.3); X.x = mix(X.x, sideE, 0.3); }
+  E.x = max(max(E.z + E.w, 2.0 * X.x), 1.2 * R) * 1.06;     // square window side (px)
   E.y = 0.5 * (E.z - E.w);                  // window centre offset above the tracked centre
   if (which == 1) { bw = -E.w; outColor = vec4(sx, sy, mode, bw); }
   else if (which == 2) outColor = E;
+  else if (which == 3) outColor = X;
   else outColor = vec4(c, d0, covS);
 }`;
 
@@ -190,8 +199,9 @@ float fgSoft(vec2 uv, float d0, float mode) {
     }
     dfFill = max(dfS, f);
   }
-  // the matte is dominated by difference-from-plate; depth only gates it and helps in the fill
-  float base = max(dfS, st * (0.29 + 0.71 * dfFill));
+  // difference-from-plate OR sticking out of the ground: a seated/still subject barely differs from the
+  // plate, so its static parts count too; the connectivity pass below removes what is not attached
+  float base = max(dfS, st * (0.55 + 0.45 * dfFill));
   return smoothstep(0.3, 0.6, dm * base);
 }
 void main() {
@@ -207,19 +217,76 @@ void main() {
   outColor = vec4(texture(uFrame, uv).rgb, m);
 }`;
 
-// ---- matte clean-up: erode (kills specks and plate-difference halos), then dilate + tiny blur, and
-// take the colour only from the eroded interior so the old background never bleeds into the edge
+// ---- connectivity: max-propagation flood from the tracked centre at half res (jump steps with a
+// line-of-sight check, never across tiles). r = connected to the seed (1) or not (0).
+const CONN_FS = `
+uniform sampler2D uPrev, uSrc, uState;
+uniform float uStep;
+uniform int uInit;
+const vec2 HALF = vec2(${ATLAS_W / 2}.0, ${ATLAS_H / 2}.0);
+const float HT = ${TS / 2}.0;
+// half-res sample of the raw matte (bilinear = 2x2 average, so 1px wires get weak and do not bridge)
+float allowedAt(vec2 p) { return smoothstep(0.35, 0.65, textureLod(uSrc, p / HALF, 0.0).a); }
+void main() {
+  vec2 p = gl_FragCoord.xy;
+  vec2 tile = floor(p / HT);
+  vec2 lo = tile * HT, hi = lo + HT;
+  float a = allowedAt(p);
+  if (uInit == 1) {
+    int i = int(tile.x + tile.y * 4.0);
+    vec4 E = texelFetch(uState, ivec2(4 * i + 2, 0), 0);
+    vec2 sp = lo + vec2(0.5, 0.5 - E.y / max(E.x, 1.0)) * HT;
+    float dist = length(p - sp) / HT;
+    outColor = vec4((1.0 - smoothstep(0.07, 0.12, dist)) * step(0.5, a), 0.0, 0.0, 1.0);
+    return;
+  }
+  float best = texelFetch(uPrev, ivec2(p), 0).r;
+  for (int k = 0; k < 8; k++) {
+    ivec2 d = ivec2(k < 3 ? -1 : (k < 5 ? 0 : 1), k == 0 || k == 3 || k == 5 ? -1 : (k == 1 || k == 6 ? 0 : 1));
+    if (d == ivec2(0)) continue;
+    vec2 q = p + vec2(d) * uStep;
+    if (q.x < lo.x || q.y < lo.y || q.x > hi.x || q.y > hi.y) continue;
+    float n = texelFetch(uPrev, ivec2(q), 0).r;
+    if (n <= best) continue;
+    vec2 o = q - p;
+    float los = 1.0;
+    if (uStep > 1.5) los = min(los, allowedAt(p + o * 0.5));
+    if (uStep > 3.5) los = min(los, min(allowedAt(p + o * 0.25), allowedAt(p + o * 0.75)));
+    if (uStep > 9.5) los = min(los, min(min(allowedAt(p + o * 0.125), allowedAt(p + o * 0.375)), min(allowedAt(p + o * 0.625), allowedAt(p + o * 0.875))));
+    best = max(best, n * smoothstep(0.25, 0.6, los));
+  }
+  outColor = vec4(best * smoothstep(0.3, 0.6, a), 0.0, 0.0, 1.0);
+}`;
+const CONN_STEPS = [32, 16, 8, 4, 2, 1, 16, 8, 4, 2, 1, 4, 2, 1];
+
+// ---- matte clean-up: erode (kills specks and plate-difference halos), keep only the part connected to
+// the seed, then dilate + tiny blur, and take the colour only from the eroded interior so the old
+// background never bleeds into the edge
 const ERODE_FS = `
-uniform sampler2D uSrc;
+uniform sampler2D uSrc, uConn;
 const vec2 ATLAS = vec2(${ATLAS_W}.0, ${ATLAS_H}.0);
 void main() {
-  vec4 c = texture(uSrc, gl_FragCoord.xy / ATLAS);
+  vec2 uv = gl_FragCoord.xy / ATLAS;
+  vec4 c = texture(uSrc, uv);
   float m = c.a;
   for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) {
     if (i == 0 && j == 0) continue;
     m = min(m, texture(uSrc, (gl_FragCoord.xy + vec2(float(i), float(j)) * 2.3) / ATLAS).a);
   }
-  outColor = vec4(c.rgb, m);
+  // connected component (half res, grown by ~1 half-res texel so the edge is not nibbled)
+  vec2 h = 1.0 / (ATLAS * 0.5);
+  float cn = textureLod(uConn, uv, 0.0).r;
+  cn = max(cn, max(max(textureLod(uConn, uv + vec2(h.x, 0.0), 0.0).r, textureLod(uConn, uv - vec2(h.x, 0.0), 0.0).r),
+                   max(textureLod(uConn, uv + vec2(0.0, h.y), 0.0).r, textureLod(uConn, uv - vec2(0.0, h.y), 0.0).r)));
+  cn = smoothstep(0.3, 0.7, cn);
+  // fallback: the flood found nothing in this tile (seed fell in a gap) -> keep the raw matte.
+  // mip 5 of the half-res connectivity = 32x32 blocks, a tile is exactly 5x5 of them
+  ivec2 t0 = ivec2(floor(gl_FragCoord.xy / ${TS}.0)) * 5;
+  float any = 0.0;
+  for (int j = 0; j < 3; j++) for (int i = 0; i < 3; i++) any = max(any, texelFetch(uConn, t0 + ivec2(i * 2, j * 2), 5).r);
+  for (int j = 0; j < 2; j++) for (int i = 0; i < 2; i++) any = max(any, texelFetch(uConn, t0 + ivec2(i * 2 + 1, j * 2 + 1), 5).r);
+  cn = mix(1.0, cn, smoothstep(0.0005, 0.004, any));
+  outColor = vec4(c.rgb, m * cn);
 }`;
 const DILATE_FS = `
 uniform sampler2D uSrc;
@@ -459,7 +526,7 @@ export default {
     const P = (id) => params.find((p) => p.id === id).value;
     const now = () => performance.now() / 1000;
 
-    let atlas = null, scrA = null, scrB = null, state = null, rowT = null, rowFid = -1;
+    let atlas = null, scrA = null, scrB = null, state = null, rowT = null, rowFid = -1, conn = null;
     const rowBuf = new Uint8Array(ROW_H * 4);
     let haveMap = false;
     const clones = Array.from({ length: MAXC }, (_, i) => ({ i, used: false }));
@@ -473,6 +540,8 @@ export default {
       scrB = ctx.target(ATLAS_W, ATLAS_H, { format: 'rgba8' });
       state = [0, 1].map(() => ctx.target(MAXC * 4, 1, { format: 'rgba16f', filter: 'nearest' }));
       rowT = ctx.target(1, ROW_H, { format: 'rgba8' });
+      conn = [0, 1].map(() => ctx.target(ATLAS_W / 2, ATLAS_H / 2, { format: 'r8', mipmap: true }));
+      conn.forEach((t) => { t.clear([0, 0, 0, 1]); t.mips(); });
     }
     function refreshRow() {
       if (rowFid === engine.frameId) return;
@@ -642,15 +711,26 @@ export default {
             uFrame: engine.tex.frame, uDepth: engine.tex.depth, uPlate: engine.tex.plate, uRow: rowT.tex,
           }, state[1]);
           state.reverse();
-          const pp = c.program(PATCH_FS), erodeP = c.program(ERODE_FS), dilateP = c.program(DILATE_FS);
+          const pp = c.program(PATCH_FS), erodeP = c.program(ERODE_FS), dilateP = c.program(DILATE_FS), connP = c.program(CONN_FS);
           for (const cl of used) {
             const tx = (cl.i % 4) * TS, ty = Math.floor(cl.i / 4) * TS;
-            const sc = { scissor: [tx, ty, TS, TS] };
             c.draw(pp, {
               uState: state[0].tex, uMi: mats[cl.i], uIdx: cl.i, uR: cl.R, uTile: [tx, ty],
               uFrame: engine.tex.frame, uDepth: engine.tex.depth, uPlate: engine.tex.plate, uRow: rowT.tex,
-            }, scrA, sc);
-            c.draw(erodeP, { uSrc: scrA.tex }, scrB, sc);
+            }, scrA, { scissor: [tx, ty, TS, TS] });
+          }
+          // one connected component per tile (all tiles at once, half res)
+          let ca = conn[0], cb = conn[1];
+          c.draw(connP, { uPrev: cb.tex, uSrc: scrA.tex, uState: state[0].tex, uStep: 1, uInit: 1 }, ca);
+          for (const st of CONN_STEPS) {
+            c.draw(connP, { uPrev: ca.tex, uSrc: scrA.tex, uState: state[0].tex, uStep: st, uInit: 0 }, cb);
+            [ca, cb] = [cb, ca];
+          }
+          ca.mips();
+          for (const cl of used) {
+            const tx = (cl.i % 4) * TS, ty = Math.floor(cl.i / 4) * TS;
+            const sc = { scissor: [tx, ty, TS, TS] };
+            c.draw(erodeP, { uSrc: scrA.tex, uConn: ca.tex }, scrB, sc);
             c.draw(dilateP, { uSrc: scrB.tex }, atlas, sc);
             cl.init = 0;
           }

@@ -22,7 +22,8 @@ void main() {
   // edge-aware smoothed depth: bilateral over two rings. d = light smoothing (drives the slab),
   // dC = heavy smoothing (drives the contour lines), rough = high-frequency depth noise around the pixel
   float d0 = texture(uDepth, vUv).r;
-  float d = d0, ws = 1.0, dC = d0, wc = 1.0, rough = 0.0;
+  float d = d0, ws = 1.0, dC = d0, wc = 1.0, rough = 0.0, busy = 0.0;
+  float l0 = luma(col);
   for (int i = 0; i < 12; i++) {
     float a = float(i) * 0.5235988 + 0.2;
     vec2 dir = vec2(cos(a), sin(a));
@@ -32,12 +33,18 @@ void main() {
     float w1 = exp(-pow((x1 - d0) / 0.07, 2.0));
     float w2 = exp(-pow((x2 - d0) / 0.09, 2.0));
     float w3 = exp(-pow((x3 - d0) / 0.09, 2.0)) * 0.8;
+    float x4 = texture(uDepth, vUv + dir * px * 30.0).r;
+    float x5 = texture(uDepth, vUv + dir * px * 48.0).r;
+    float w4 = exp(-pow((x4 - d0) / 0.08, 2.0)) * 0.7;
+    float w5 = exp(-pow((x5 - d0) / 0.08, 2.0)) * 0.6;
     d += x1 * w1; ws += w1;
-    dC += x1 * w1 + x2 * w2 + x3 * w3; wc += w1 + w2 + w3;
+    dC += x1 * w1 + x2 * w2 + x3 * w3 + x4 * w4 + x5 * w5; wc += w1 + w2 + w3 + w4 + w5;
     rough += abs(x1 - x2) + abs(x2 - x3) * 0.6;
+    busy += abs(luma(texture(uInput, vUv + dir * px * 2.5).rgb) - l0) + abs(luma(texture(uInput, vUv + dir * px * 7.0).rgb) - l0) * 0.5;
   }
   d /= ws; dC /= wc; rough /= 12.0;
-  float calm = 1.0 - smoothstep(0.022, 0.07, rough);   // noisy / high-frequency depth: no contours there
+  busy /= 12.0;
+  float calm = (1.0 - smoothstep(0.022, 0.07, rough)) * (1.0 - 0.9 * smoothstep(0.09, 0.17, busy));   // noisy depth or fine texture (foliage, branches): no contours there
   FW = min(fwidth(d), 0.05);
   float inside = 0.0, edge = 0.0;
   inside = slabIn(uLive.x, uLive.y, d) * uLive.z;

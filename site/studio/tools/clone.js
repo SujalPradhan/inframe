@@ -62,12 +62,13 @@ uniform vec4 uPar[8];        // R px, active, init (0 none, 1 fresh, 2 recentre)
 uniform vec2 uInit[8];
 void main() {
   int x = int(gl_FragCoord.x);
-  int i = x >> 1;
-  bool second = (x & 1) == 1;
-  vec4 A = texelFetch(uPrev, ivec2(2 * i, 0), 0);
-  vec4 B = texelFetch(uPrev, ivec2(2 * i + 1, 0), 0);
+  int i = x >> 2;
+  int which = x & 3;
+  vec4 A = texelFetch(uPrev, ivec2(4 * i, 0), 0);
+  vec4 B = texelFetch(uPrev, ivec2(4 * i + 1, 0), 0);
+  vec4 E = texelFetch(uPrev, ivec2(4 * i + 2, 0), 0);
   vec4 par = uPar[i];
-  if (par.y < 0.5) { outColor = second ? B : A; return; }
+  if (par.y < 0.5 || which == 3) { outColor = which == 0 ? A : (which == 1 ? B : E); return; }
   float R = par.x;
   vec2 c = A.xy; float d0 = A.z; float mode = B.z;
   bool fresh = par.z > 0.5 && par.z < 1.5;
@@ -113,7 +114,36 @@ void main() {
   }
   c = clamp(c, vec2(-0.3), vec2(1.3));
   float covS = fresh ? cov : mix(A.w, cov, 0.5);
-  outColor = second ? vec4(sx, sy, mode, bw) : vec4(c, d0, covS);
+  // vertical extent of the blob (top / bottom of the person) from three columns, walking out from the centre
+  float topE = 0.0, botE = 0.0;
+  for (int dir = 0; dir < 2; dir++) {
+    float ext = 0.0; int gap = 0;
+    float sg = dir == 0 ? 1.0 : -1.0;
+    for (int st = 0; st < 90; st++) {
+      float dist = float(st) * 5.0;
+      if (dist > 2.3 * R) break;
+      float t = 0.0;
+      for (int cx = -1; cx <= 1; cx++) {
+        vec2 uv = xform(Mi, c + vec2(float(cx) * 0.2 * R, sg * dist) / VID);
+        float d = texture(uDepth, uv).r;
+        float dm = dBand(d, d0);
+        float df = difStep(difAt(uv));
+        float mm = dm * max(stick(uv, d) * mix(0.3 + 0.7 * df, 1.0, mode), 0.9 * df) * inside01(uv);
+        t = max(t, mm);
+      }
+      if (t > 0.4) { ext = dist; gap = 0; } else if (++gap > 7) break;
+    }
+    if (dir == 0) topE = ext; else botE = ext;
+  }
+  topE = clamp(topE + 0.08 * R + 6.0, 0.45 * R, 2.3 * R);
+  botE = clamp(botE + 0.08 * R + 6.0, 0.45 * R, 2.3 * R);
+  if (fresh) E = vec4(0.0, 0.0, topE, botE);
+  else { E.z = mix(E.z, topE, 0.3); E.w = mix(E.w, botE, 0.3); }
+  E.x = max(E.z + E.w, 1.2 * R) * 1.06;     // square window side (px)
+  E.y = 0.5 * (E.z - E.w);                  // window centre offset above the tracked centre
+  if (which == 1) { bw = -E.w; outColor = vec4(sx, sy, mode, bw); }
+  else if (which == 2) outColor = E;
+  else outColor = vec4(c, d0, covS);
 }`;
 
 // ---- patch: the clone's window of the current frame, premultiplied, with a soft matte
@@ -139,7 +169,7 @@ float fgSoft(vec2 uv, float d0, float mode) {
     c0 += difStep(difAt(uv + vec2(cos(a), sin(a)) * 3.0 * px));
   }
   c0 /= 8.0;
-  float dfS = smoothstep(0.35, 0.75, c0);
+  float dfS = smoothstep(0.3, 0.7, c0);
   float dfFill = dfS;
   // pixels that look static: look further around for changed pixels (fills the inside of a dark shirt)
   if (dfS < 0.9) {
@@ -160,20 +190,59 @@ float fgSoft(vec2 uv, float d0, float mode) {
     }
     dfFill = max(dfS, f);
   }
-  float base = max(st, 0.9 * dfS);
-  // things that do not differ from the clean plate (poles, fences) fade out of the matte
-  return smoothstep(0.3, 0.7, dm * base * (0.55 + 0.45 * dfFill));
+  // the matte is dominated by difference-from-plate; depth only gates it and helps in the fill
+  float base = max(dfS, st * (0.29 + 0.71 * dfFill));
+  return smoothstep(0.3, 0.6, dm * base);
 }
 void main() {
   vec2 pu = (gl_FragCoord.xy - uTile) / TILE;
   int i = int(uIdx + 0.5);
-  vec4 A = texelFetch(uState, ivec2(2 * i, 0), 0);
-  vec4 B = texelFetch(uState, ivec2(2 * i + 1, 0), 0);
-  vec2 off = (pu - 0.5) * uR * ${WINDOW.toFixed(2)};
+  vec4 A = texelFetch(uState, ivec2(4 * i, 0), 0);
+  vec4 B = texelFetch(uState, ivec2(4 * i + 1, 0), 0);
+  vec4 E = texelFetch(uState, ivec2(4 * i + 2, 0), 0);
+  vec2 off = (pu - 0.5) * E.x + vec2(0.0, E.y);
   vec2 uv = xform(uMi, A.xy + off / VID);
-  float w = 1.0 - smoothstep(0.78, 1.0, length(vec2(off.x, off.y * 0.8)) / uR);
-  float m = fgSoft(uv, A.z, B.z) * w * inside01(uv);
-  outColor = vec4(texture(uFrame, uv).rgb * m, m);
+  float edge = smoothstep(0.0, 0.07, min(min(pu.x, 1.0 - pu.x), min(pu.y, 1.0 - pu.y)));
+  float m = fgSoft(uv, A.z, B.z) * edge * inside01(uv);
+  outColor = vec4(texture(uFrame, uv).rgb, m);
+}`;
+
+// ---- matte clean-up: erode (kills specks and plate-difference halos), then dilate + tiny blur, and
+// take the colour only from the eroded interior so the old background never bleeds into the edge
+const ERODE_FS = `
+uniform sampler2D uSrc;
+const vec2 ATLAS = vec2(${ATLAS_W}.0, ${ATLAS_H}.0);
+void main() {
+  vec4 c = texture(uSrc, gl_FragCoord.xy / ATLAS);
+  float m = c.a;
+  for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) {
+    if (i == 0 && j == 0) continue;
+    m = min(m, texture(uSrc, (gl_FragCoord.xy + vec2(float(i), float(j)) * 2.3) / ATLAS).a);
+  }
+  outColor = vec4(c.rgb, m);
+}`;
+const DILATE_FS = `
+uniform sampler2D uSrc;
+const vec2 ATLAS = vec2(${ATLAS_W}.0, ${ATLAS_H}.0);
+float dil(vec2 p) {
+  float m = 0.0;
+  for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++)
+    m = max(m, texture(uSrc, (p + vec2(float(i), float(j)) * 2.3) / ATLAS).a);
+  return m;
+}
+void main() {
+  vec2 p = gl_FragCoord.xy;
+  float a = (dil(p) * 2.0 + dil(p + vec2(1.0, 0.0)) + dil(p - vec2(1.0, 0.0)) + dil(p + vec2(0.0, 1.0)) + dil(p - vec2(0.0, 1.0))) / 6.0;
+  a = smoothstep(0.2, 0.8, a);
+  vec3 s = vec3(0.0); float ws = 0.0;
+  for (int j = -2; j <= 2; j++) for (int i = -2; i <= 2; i++) {
+    vec4 t = texture(uSrc, (p + vec2(float(i), float(j)) * 1.8) / ATLAS);
+    float w = t.a * t.a;
+    s += t.rgb * w; ws += w;
+  }
+  vec4 c0 = texture(uSrc, p / ATLAS);
+  vec3 rgb = ws > 0.02 ? mix(s / ws, c0.rgb, smoothstep(0.35, 0.85, c0.a)) : c0.rgb;
+  outColor = vec4(rgb * a, a);
 }`;
 
 // ---- farthest depth along each image row (the ground / background profile)
@@ -209,8 +278,9 @@ void main() {
     if (appear <= 0.002) continue;
     float lift = c1.z, poof = c1.w, R = c2.z;
     float s = c0.z * (1.0 + 0.05 * lift);
-    vec4 A = texelFetch(uState, ivec2(2 * i, 0), 0);
-    vec4 B = texelFetch(uState, ivec2(2 * i + 1, 0), 0);
+    vec4 A = texelFetch(uState, ivec2(4 * i, 0), 0);
+    vec4 B = texelFetch(uState, ivec2(4 * i + 1, 0), 0);
+    vec4 E = texelFetch(uState, ivec2(4 * i + 2, 0), 0);
     vec2 cCur = xform(uMinv[i], A.xy);
     vec2 centerDest = c0.xy + (cCur - c2.xy) * s;
     float present = smoothstep(0.008, 0.05, A.w);
@@ -242,19 +312,20 @@ void main() {
     vec2 base = centerDest + vec2(0.0, lift * 16.0 / VID.y);
     vec2 rel = (uv - base) * VID / s;
     rel.x *= c1.x;
-    float S = R * ${WINDOW.toFixed(2)};
-    vec2 pu = 0.5 + rel / S;
+    float S = E.x;
+    vec2 pu = 0.5 + (rel - vec2(0.0, E.y)) / S;
     if (pu.x < 0.015 || pu.x > 0.985 || pu.y < 0.015 || pu.y > 0.985) continue;
     vec2 tile = vec2(mod(float(i), 4.0), floor(float(i) / 4.0)) * TILE;
     vec2 tuv = (tile + pu * TILE) / ATLAS;
     vec4 pc = texture(uAtlas, tuv);
     float a = pc.a;
     float glow = 0.0;
-    if (lift > 0.02) {
-      vec2 o = vec2(3.5 / S);
+    float hl = max(lift, land * land * smoothstep(0.0, 0.08, 1.0 - land));
+    if (hl > 0.02) {
+      vec2 o = vec2((3.5 + 5.0 * land) / S);
       float mx = max(max(texture(uAtlas, tuv + vec2(o.x, 0.0) * TILE / ATLAS).a, texture(uAtlas, tuv - vec2(o.x, 0.0) * TILE / ATLAS).a),
                      max(texture(uAtlas, tuv + vec2(0.0, o.y) * TILE / ATLAS).a, texture(uAtlas, tuv - vec2(0.0, o.y) * TILE / ATLAS).a));
-      glow = clamp(mx - a, 0.0, 1.0) * lift;
+      glow = clamp(mx - a, 0.0, 1.0) * hl;
     }
     // dissolve into dust
     float dust = 0.0;
@@ -278,8 +349,21 @@ void main() {
     float sd = (texture(uDepth, uv).r * 2.0 + texture(uDepth, uv + vec2(dp.x, 0.0)).r + texture(uDepth, uv - vec2(dp.x, 0.0)).r
               + texture(uDepth, uv + vec2(0.0, dp.y)).r + texture(uDepth, uv - vec2(0.0, dp.y)).r) / 6.0;
     float occ = smoothstep(0.2, 0.5, log((sd + 0.03) / cloneD)) * (1.0 - lift);
-    float aa = a * appear * (1.0 - occ);
+    float aa = a * appear * (1.0 - occ) * smoothstep(0.015, 0.06, A.w);
     vec3 rgb = pc.rgb / max(pc.a, 1e-3);
+    // match the light of the destination: compare the clean plate around the feet there and at the source
+    {
+      vec2 srcF = cCur + vec2(0.0, B.w) / VID;
+      vec2 dstF = centerDest + vec2(0.0, B.w * s) / VID;
+      vec3 ls = vec3(0.0), ld = vec3(0.0);
+      for (int q = 0; q < 6; q++) {
+        vec2 o = vec2(float(q % 3) - 1.0, (q < 3) ? 0.1 : 0.45) * R * 0.8 / VID;
+        ls += texture(uPlate, srcF + o).rgb;
+        ld += texture(uPlate, dstF + o * s).rgb;
+      }
+      vec3 gain = pow(clamp((ld + 0.24) / (ls + 0.24), vec3(0.55), vec3(1.6)), vec3(0.8));
+      rgb *= mix(vec3(1.0), gain, clamp(1.0 - lift, 0.0, 1.0));
+    }
     col = mix(col, rgb, clamp(aa, 0.0, 1.0));
     col += vec3(0.45, 0.82, 1.0) * glow * 0.7 * appear;
     vec3 dustCol = vec3(0.88, 0.84, 0.78) * (0.65 + 0.35 * luma(col) * 1.5);
@@ -375,7 +459,7 @@ export default {
     const P = (id) => params.find((p) => p.id === id).value;
     const now = () => performance.now() / 1000;
 
-    let atlas = null, state = null, rowT = null, rowFid = -1;
+    let atlas = null, scrA = null, scrB = null, state = null, rowT = null, rowFid = -1;
     const rowBuf = new Uint8Array(ROW_H * 4);
     let haveMap = false;
     const clones = Array.from({ length: MAXC }, (_, i) => ({ i, used: false }));
@@ -385,7 +469,9 @@ export default {
     function ensure() {
       if (atlas) return;
       atlas = ctx.target(ATLAS_W, ATLAS_H, { format: 'rgba8' });
-      state = [0, 1].map(() => ctx.target(MAXC * 2, 1, { format: 'rgba16f', filter: 'nearest' }));
+      scrA = ctx.target(ATLAS_W, ATLAS_H, { format: 'rgba8' });
+      scrB = ctx.target(ATLAS_W, ATLAS_H, { format: 'rgba8' });
+      state = [0, 1].map(() => ctx.target(MAXC * 4, 1, { format: 'rgba16f', filter: 'nearest' }));
       rowT = ctx.target(1, ROW_H, { format: 'rgba8' });
     }
     function refreshRow() {
@@ -557,13 +643,16 @@ export default {
             uFrame: engine.tex.frame, uDepth: engine.tex.depth, uPlate: engine.tex.plate, uRow: rowT.tex,
           }, state[1]);
           state.reverse();
-          const pp = c.program(PATCH_FS);
+          const pp = c.program(PATCH_FS), erodeP = c.program(ERODE_FS), dilateP = c.program(DILATE_FS);
           for (const cl of used) {
             const tx = (cl.i % 4) * TS, ty = Math.floor(cl.i / 4) * TS;
+            const sc = { scissor: [tx, ty, TS, TS] };
             c.draw(pp, {
               uState: state[0].tex, uMi: mats[cl.i], uIdx: cl.i, uR: cl.R, uTile: [tx, ty],
               uFrame: engine.tex.frame, uDepth: engine.tex.depth, uPlate: engine.tex.plate, uRow: rowT.tex,
-            }, atlas, { scissor: [tx, ty, TS, TS] });
+            }, scrA, sc);
+            c.draw(erodeP, { uSrc: scrA.tex }, scrB, sc);
+            c.draw(dilateP, { uSrc: scrB.tex }, atlas, sc);
             cl.init = 0;
           }
           needAll = false; lastR = Rsum;
@@ -573,7 +662,7 @@ export default {
         const ord = new Float32Array(MAXC);
         order.forEach((cl, k) => { ord[k] = cl.i; });
         c.draw(c.program(COMPOSITE_FS), {
-          uInput: c.input, uAtlas: atlas.tex, uState: state[0].tex, uDepth: engine.tex.depth,
+          uInput: c.input, uAtlas: atlas.tex, uState: state[0].tex, uDepth: engine.tex.depth, uPlate: engine.tex.plate,
           uMinv: minv, uC0: c0, uC1: c1, uC2: c2, uOrd: ord, uN: order.length, uTime: c.time,
         });
       },

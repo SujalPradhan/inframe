@@ -70,7 +70,7 @@ vec4 slot(int i, out float glow, out float line) {
     mn = min(mn, chan(texture(uMask, uv + d), i));
   }
   // only the outer rim, not the valleys between overlapping strokes
-  line = (1.0 - smoothstep(0.0, 1.6 * fw, abs(rawBase - 0.42))) * step(0.04, rawBase) * ok * (1.0 - smoothstep(0.2, 0.45, mn));
+  line = (1.0 - smoothstep(0.0, 1.6 * fw, abs(rawBase - 0.42))) * step(0.04, rawBase) * ok * (1.0 - smoothstep(0.2, 0.45, mn)) * (1.0 - smoothstep(0.15, 0.4, raw - rawBase));
   return vec4(c, m);
 }
 

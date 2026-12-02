@@ -28,7 +28,10 @@ and intuitive, and run in real time in the browser (static site, GitHub Pages, n
 - `site/studio/engine/brush.js` — shared brush helpers: world-locked paint masks, brush cursor, brush radius
 - `site/studio/dev.html` — bare engine harness (`?mouse=1` skips the camera, `?clip=id`, `?tool=id`, `?paused`); `window.engine`
 - `site/studio/tools/<id>.js` — one module per tool (one owner per tool). `freeze.js` and `erase.js` are the reference tools.
-- `site/studio/tools/index.js` — registry: default export = ordered array of tool modules (dock order = pass-chain order)
+- `site/studio/tools/index.js` — registry (static imports). Exports `DOCK_ORDER` / `dock` (what people see, keys 1-9, 0, -, =) and
+  `CHAIN_ORDER` / `chain` (render order: geometry → time edits → portal → looks & lights → weather/neon → lens). A new tool
+  must be added to both lists.
+- `site/studio/ui/showcase.js` — the scripted demo (synthetic pointer events + captions); `ui/landing.js` — landing tool strip
 - Reuse vendored MediaPipe: `site/vendor/mediapipe/vision_bundle.mjs`, `wasm/`, `site/models/hand_landmarker.task`.
   CDNs are blocked in the dev container, so everything stays vendored. Google Fonts are fine.
 - Old "step in" code in `site/src/` is legacy; don't build on it.
@@ -37,7 +40,7 @@ and intuitive, and run in real time in the browser (static site, GitHub Pages, n
 ## Engine API (engine.js)
 ```js
 import { createEngine } from './engine/engine.js';
-const engine = await createEngine(canvas, { historyFrames: 48, historyWidth: 480,
+const engine = await createEngine(canvas, { historyFrames: 96, historyWidth: 480, chainOrder: CHAIN_ORDER, quality: 'auto',
   fit: 'contain' /*|'cover'*/, hands: false /*true = start the camera right away*/, mouse: true });
 await engine.loadClip(clipEntry);          // video + plates; resolves when the first frame is on the GPU
 engine.gl, engine.canvas
@@ -57,6 +60,11 @@ engine.video       // HTMLVideoElement (muted, loop). engine.time, engine.durati
 engine.frameId     // increments when a new video frame was uploaded
 engine.output      // texture of the last pass-chain result
 engine.stats       // {fps, frameMs (CPU per frame), halfFloat}
+engine.quality     // 'high' | 'low'. Performance guard: with quality 'auto' (default) the engine switches to 'low' after
+                   // ~3 s under 30 fps: canvas DPR drops to 1 and a 'quality' event {quality, auto} fires (the UI toasts).
+                   // Tools SHOULD read engine.quality each frame and halve expensive work when 'low' (fewer taps,
+                   // half-res targets, skip optional passes). engine.setQuality('high'|'low'|'auto'); ?quality=low in the URL.
+engine.setChainOrder(ids); engine.chainOrder   // pass-chain order by tool id (unlisted tools run last)
 engine.plateMode   // 'keys' | 'static' | 'running'
 engine.input       // see Input API
 engine.addTool(module) -> instance; engine.getTool(id); engine.tools; engine.removeTool(id)
@@ -78,7 +86,7 @@ letterboxed (`contain`) or cropped (`cover`) into it. Pointer/touch events are b
 Render order each animation frame: input tick → if a new video frame arrived (requestVideoFrameCallback):
 upload the stacked video once, split into frame/depth, push a 480-wide copy into the history ring,
 update the plate → **pass chain**: `color = tex.frame` → for each tool instance whose `isActiveLayer()` is
-true, in registry order, `instance.render(ctx)` reads `ctx.input` (texture of the chain so far) and MUST
+true, in CHAIN order, `instance.render(ctx)` reads `ctx.input` (texture of the chain so far) and MUST
 draw `ctx.output` (a 960x540 RGBA8 ping-pong target) → present to the canvas → `overlay(ctx)` of the
 ACTIVE tool only, drawn straight onto the canvas (ctx.output = screen, viewport = the video rect, alpha
 blending on, `uResolution` = on-screen px) → `'frame'` event. A tool whose render throws is disabled
@@ -171,15 +179,21 @@ Mouse emulation: left-drag = pinch; wheel = wheel; **shift-drag** = two-hand aro
 (horizontal = spread/scale, vertical = rotate); two-finger touch = real two-hand gesture.
 Global gestures are handled by the UI (it reads `engine.input.hands` / the 'gesture' event), not tools:
 open-palm swipe left/right = previous/next tool; both palms open held 1 s = reset all; fist held = pause/play.
-Keyboard: 1–9 tools, Z undo (reset active tool), Space play/pause, R reset all, ←/→ clips, S snapshot, C record.
-Tools may use swipe up/down, roll, palm-hold and wheel freely.
+Keyboard: 1–9, 0, -, = tools (dock order), [ ] cycle, Z clear the active tool, Space play/pause, R reset all, ←/→ clips,
+S snapshot, C record, D showcase, F fullscreen, H help.
+Tools may use swipe up/down, roll, palm-hold and wheel freely. A tool that needs fast left/right hand motion can
+declare `capturesSwipe: true` on its instance (global left/right swipes are ignored while it is active) or a method
+`capturesSwipe({dir}) -> bool`, which the UI calls ~0.45 s after the swipe and skips the tool switch if it returns
+true (e.g. Weather: return true when a "wave" reversal happened in the last second).
+The UI draws a filling ring around an open palm as `palmHold` grows, so "hold palm = clear this tool" is visible.
 
 ## Tool module contract (site/studio/tools/<id>.js)
 ```js
 export default {
   id: 'freeze', name: 'Freeze', icon: '<svg viewBox="0 0 24 24" ...>' /*24x24 stroke icon, currentColor*/,
   tagline: 'Pinch and paint to stop time',
-  hints: [{ gesture: 'pinch-drag'|'palm'|'point'|'fist'|'two-hand'|'roll'|'swipe', text: 'Pinch & paint to freeze' }],
+  hints: [{ gesture: 'pinch-drag'|'palm'|'point'|'fist'|'two-hand'|'roll'|'swipe', text: 'Pinch & paint to freeze',
+            mouse: 'Drag to paint a freeze' /*optional: mouse wording; else ui/coach.js MOUSE table, else generic*/ }],
   create(engine, ctx) {            // ctx = this tool's pass context (allocate targets here or lazily)
     const params = [{ id: 'size', label: 'Brush', min: 20, max: 260, step: 1, value: 90 }];
     return {
@@ -207,3 +221,17 @@ freeze (Time Brush), erase (Vanish), clone (Clone), light (Hand Light), parallax
 focus (Focus Pull), timewarp (Rewind/Echo), slice (Depth X-ray / colour splash), weather (Rain/Snow/Fog),
 neon (Neon Graffiti on surfaces), portal (Portal to another clip), liquify (Touch the water),
 popout (Pull it out of the frame), lens (Magnifier), grade (Day ↔ Night).
+
+## UX conventions (polish pass)
+- Hint wording: imperative, gesture first, under ~50 characters: "Pinch & paint to freeze", "Hold an open palm to …".
+  Mouse wording mirrors it: drag = pinch, scroll = brush size / zoom / dial, shift-drag = two-hand, shift-scroll =
+  secondary dial (colour, scrub), Z = what palm-hold does.
+- Open palm held still (`palm-hold`) clears or resets the active tool, always with a short fade. Both palms = reset all.
+- The coach card sits bottom-left, dims while a stroke is in progress and fades ~2.5 s after the first gesture it
+  asked for. After two visits a tool only gets a one-line reminder.
+- Default clip is Rush Hour (static camera). Tools with a favourite clip get a "Try on …" chip in the params panel
+  (`SUGGEST` in ui/stage.js). Clip switches hold the last frame crisp and crossfade; neighbours are prefetched.
+- Showcase: `?demo=1`, the landing "Watch demo" button, `D`, or 20 s without input on the stage. It drives the real
+  tools with synthetic PointerEvents (isTrusted = false); any trusted pointer/key/wheel/touch or a hand in view stops
+  it and resets the stage. Scenes live in `scenes` in ui/showcase.js.
+- `?debug=1` shows fps, CPU ms, quality, hand detection rate and how many layers are in the chain.

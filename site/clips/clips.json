@@ -5,6 +5,8 @@
     "genre": "Sport",
     "src": "clips/football/clip.mp4",
     "poster": "clips/football/poster.jpg",
+    "plate": "clips/football/plate.jpg",
+    "plates": "clips/football/plates.json",
     "width": 960,
     "height": 540,
     "credit": {
@@ -26,6 +28,8 @@
     "genre": "Ad",
     "src": "clips/ad/clip.mp4",
     "poster": "clips/ad/poster.jpg",
+    "plate": "clips/ad/plate.jpg",
+    "plates": "clips/ad/plates.json",
     "width": 960,
     "height": 540,
     "credit": {
@@ -47,6 +51,8 @@
     "genre": "Edtech",
     "src": "clips/edtech/clip.mp4",
     "poster": "clips/edtech/poster.jpg",
+    "plate": "clips/edtech/plate.jpg",
+    "plates": "clips/edtech/plates.json",
     "width": 960,
     "height": 540,
     "credit": {
@@ -68,6 +74,8 @@
     "genre": "Music",
     "src": "clips/music/clip.mp4",
     "poster": "clips/music/poster.jpg",
+    "plate": "clips/music/plate.jpg",
+    "plates": "clips/music/plates.json",
     "width": 960,
     "height": 540,
     "credit": {
@@ -89,6 +97,8 @@
     "genre": "Travel",
     "src": "clips/travel/clip.mp4",
     "poster": "clips/travel/poster.jpg",
+    "plate": "clips/travel/plate.jpg",
+    "plates": "clips/travel/plates.json",
     "width": 960,
     "height": 540,
     "credit": {
@@ -110,6 +120,8 @@
     "genre": "City",
     "src": "clips/city/clip.mp4",
     "poster": "clips/city/poster.jpg",
+    "plate": "clips/city/plate.jpg",
+    "plates": "clips/city/plates.json",
     "width": 960,
     "height": 540,
     "credit": {
@@ -131,6 +143,8 @@
     "genre": "Night",
     "src": "clips/night/clip.mp4",
     "poster": "clips/night/poster.jpg",
+    "plate": "clips/night/plate.jpg",
+    "plates": "clips/night/plates.json",
     "width": 960,
     "height": 540,
     "credit": {
@@ -152,6 +166,8 @@
     "genre": "Nature",
     "src": "clips/nature/clip.mp4",
     "poster": "clips/nature/poster.jpg",
+    "plate": "clips/nature/plate.jpg",
+    "plates": "clips/nature/plates.json",
     "width": 960,
     "height": 540,
     "credit": {

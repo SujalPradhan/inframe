@@ -10,100 +10,197 @@ and intuitive, and run in real time in the browser (static site, GitHub Pages, n
 ## Assets per clip (site/clips/<id>/)
 - `clip.mp4` — 960x1080 stacked: top 960x540 RGB, bottom 960x540 depth (near = white). 25 fps, ~12 s, loops.
 - `poster.jpg` — 960x540.
-- `plate.jpg` — 960x540 clean plate (temporal median of the RGB half = background with movers removed).
-- `clips.json` — list; fields id, title, genre, src, poster, plate, width, height, credit{author,source,url,license}.
+- `plate.jpg` — 960x540 clean plate (single image fallback: the middle key plate).
+- `plates.json` + `plates/NN.jpg` — key clean plates every 12 frames plus per-frame camera motion.
+  Made by `tools/make_plates.py` (camera tracking with optical flow + RANSAC similarity transforms;
+  each key plate is a *depth-aware* temporal median: per pixel only samples near the farthest depth seen
+  count, so people who linger are removed too). The engine warps the two nearest key plates into the
+  current frame, so `tex.plate` follows the camera. Re-run after adding clips:
+  `python3 -m venv tools/.venv && tools/.venv/bin/pip install numpy opencv-python-headless && tools/.venv/bin/python tools/make_plates.py [--only id,id]`.
+- `clips.json` — list; fields id, title, genre, src, poster, plate, plates, width, height, credit{author,source,url,license}.
+  The UI passes entries with absolute URLs; relative URLs resolve against the page.
 
 ## Files and ownership
 - `site/index.html`, `site/styles.css`, `site/studio/ui/*.js` — shell, dock, HUD, onboarding (UI owner)
-- `site/studio/engine/engine.js` — WebGL2 engine, textures, frame history, pass chain (engine owner)
-- `site/studio/engine/input.js` — hands + mouse → unified pointer/hand state (engine owner)
-- `site/studio/engine/gl.js` — small GL helpers (programs, targets, fullscreen quad) (engine owner)
-- `site/studio/tools/<id>.js` — one module per tool (one owner per tool)
-- `site/studio/tools/index.js` — registry: ordered list of tool modules (orchestrator / integration)
+- `site/studio/engine/engine.js` — WebGL2 engine, textures, plates, motion, history, pass chain (engine owner)
+- `site/studio/engine/input.js` — hands + mouse/touch → unified hand state, pointer events, gestures (engine owner)
+- `site/studio/engine/gl.js` — GL helpers (programs + uniform reflection, targets, blend modes, GLSL includes, mat3)
+- `site/studio/engine/brush.js` — shared brush helpers: world-locked paint masks, brush cursor, brush radius
+- `site/studio/dev.html` — bare engine harness (`?mouse=1` skips the camera, `?clip=id`, `?tool=id`, `?paused`); `window.engine`
+- `site/studio/tools/<id>.js` — one module per tool (one owner per tool). `freeze.js` and `erase.js` are the reference tools.
+- `site/studio/tools/index.js` — registry: default export = ordered array of tool modules (dock order = pass-chain order)
 - Reuse vendored MediaPipe: `site/vendor/mediapipe/vision_bundle.mjs`, `wasm/`, `site/models/hand_landmarker.task`.
   CDNs are blocked in the dev container, so everything stays vendored. Google Fonts are fine.
-- Old "step in" code in `site/src/` is legacy; don't build on it (gestures.js may be mined for ideas).
+- Old "step in" code in `site/src/` is legacy; don't build on it.
+- Never give a DOM element `id="dbg"` (MediaPipe's wasm calls `window.dbg`).
 
 ## Engine API (engine.js)
 ```js
-const engine = await createEngine(canvas, { historyFrames: 48, historyWidth: 480 });
-await engine.loadClip(clipEntry);          // loads video + plate; resolves when first frame ready
-engine.gl                                  // WebGL2RenderingContext
-engine.size                                // {w:960, h:540} video-space pixel size of output
-engine.tex.frame   // current RGB frame (sampler2D, full res, linear)
-engine.tex.depth   // current depth (sampler2D, R channel, 1 = near)
-engine.tex.plate   // clean plate RGB
-engine.tex.history // sampler2DArray RGBA8, historyFrames layers at historyWidth; engine.historyLayer(framesAgo) -> layer index (float uniform)
-engine.video       // HTMLVideoElement; engine.time, engine.duration, engine.setRate(r), engine.pause(), engine.play(), engine.seek(t)
+import { createEngine } from './engine/engine.js';
+const engine = await createEngine(canvas, { historyFrames: 48, historyWidth: 480,
+  fit: 'contain' /*|'cover'*/, hands: false /*true = start the camera right away*/, mouse: true });
+await engine.loadClip(clipEntry);          // video + plates; resolves when the first frame is on the GPU
+engine.gl, engine.canvas
+engine.size        // {w:960, h:540} video-space pixel size of every engine texture / chain target
+engine.tex.frame   // current RGB frame (sampler2D, 960x540, linear, upright in GL uv)
+engine.tex.depth   // current depth (sampler2D R8, 1 = near)
+engine.tex.plate   // clean plate for the CURRENT frame (key plates warped by camera motion; static plate.jpg
+                   // fallback; else a running per-pixel median estimate). Re-read engine.tex.plate each frame.
+engine.tex.history // sampler2DArray RGBA8 ring, historyFrames layers at historyWidth x (historyWidth*9/16)
+engine.historyLayer(framesAgo) -> layer index (0 = newest); engine.history {width,height,layers,head,count}
+engine.motion      // camera tracking: {available, fps, frames, frameIndex /*current video frame*/,
+                   //   matrix(fromFrame, toFrame) -> mat3 (Float32Array(9), column-major, GL uv -> GL uv),
+                   //   mapPoint(x, y, fromFrame, toFrame) -> [x, y] (video space), scale(from, to)}
+                   // identity when the clip has no plates.json
+engine.video       // HTMLVideoElement (muted, loop). engine.time, engine.duration, engine.paused,
+                   // engine.setRate(r), engine.pause(), engine.play(), engine.seek(t)
 engine.frameId     // increments when a new video frame was uploaded
+engine.output      // texture of the last pass-chain result
+engine.stats       // {fps, frameMs (CPU per frame), halfFloat}
+engine.plateMode   // 'keys' | 'static' | 'running'
 engine.input       // see Input API
-engine.addTool(toolModule) -> instance; engine.setActiveTool(id); engine.activeTool
-engine.resetTool(id); engine.resetAll();
-engine.on('frame'|'tool'|'clip'|'hands', fn)
-engine.snapshot() -> Promise<Blob>; engine.captureStream(fps)
+engine.addTool(module) -> instance; engine.getTool(id); engine.tools; engine.removeTool(id)
+engine.setActiveTool(id); engine.activeTool /*instance*/; engine.activeToolId
+engine.resetTool(id = active); engine.resetAll();
+engine.on(name, fn) -> off(); engine.off(name, fn)
+  // 'frame' {time, dt, fps, frameId} every rendered frame      'tool' {id, prev, instance}
+  // 'clip' entry                                              'hands' hands[] after every hand update
+  // 'input' pointer events (below)                             'gesture' gesture events (below)
+  // 'camera' {status:'starting'|'ready'|'denied'|'error'|'off', delegate?, error?}
+  // 'reset' {id|null}   'playstate' {paused}   'error' {type}
+engine.snapshot() -> Promise<Blob> (PNG 960x540 of the chain output, no overlays)
+engine.captureStream(fps) -> MediaStream of the canvas (includes the active tool's overlay)
+engine.clientToVideo(clientX, clientY) -> [x, y]; engine.videoToCanvas(x, y); engine.videoRect (CSS px); engine.setFit(f)
 ```
-Render order each animation frame: upload new video frame (+ push to history ring), then run the
-**pass chain**: `color = tex.frame` → for each tool instance with `instance.isActiveLayer()` true
-(state exists, e.g. painted regions), in registry order, call `instance.render(ctx)` which reads
-`ctx.input` (texture of the chain so far) and draws into `ctx.output` (ping-pong FBO) → present to
-canvas → overlay pass for the active tool (`instance.overlay?.(ctx)`, e.g. brush cursor, drawn last,
-not recorded? — overlays ARE drawn into the canvas but tools keep them subtle).
+The canvas drawing buffer follows its CSS size × devicePixelRatio (max 2); the 960x540 output is
+letterboxed (`contain`) or cropped (`cover`) into it. Pointer/touch events are bound on that canvas.
 
-`ctx` (pass context) provides:
+Render order each animation frame: input tick → if a new video frame arrived (requestVideoFrameCallback):
+upload the stacked video once, split into frame/depth, push a 480-wide copy into the history ring,
+update the plate → **pass chain**: `color = tex.frame` → for each tool instance whose `isActiveLayer()` is
+true, in registry order, `instance.render(ctx)` reads `ctx.input` (texture of the chain so far) and MUST
+draw `ctx.output` (a 960x540 RGBA8 ping-pong target) → present to the canvas → `overlay(ctx)` of the
+ACTIVE tool only, drawn straight onto the canvas (ctx.output = screen, viewport = the video rect, alpha
+blending on, `uResolution` = on-screen px) → `'frame'` event. A tool whose render throws is disabled
+(logged once) until it is reset; overlays that throw are dropped.
+
+`ctx` (per-tool pass context, also passed to `create(engine, ctx)`):
 ```js
-ctx.gl, ctx.engine, ctx.input /*texture*/, ctx.output /*target*/, ctx.time, ctx.dt, ctx.size
-ctx.program(fragSrc) -> prog            // cached; fragment shader gets: in vec2 vUv; uniforms you set; `out vec4 outColor`
-ctx.draw(prog, uniforms, target = ctx.output)  // uniforms: {uName: number|[..]|texture|{tex, unit}|{array: texArray}}
-ctx.target(w, h, {format:'rgba8'|'r8'|'rgba16f', filter:'linear'}) -> {tex, fbo, w, h}  // tool-owned persistent targets
-ctx.copy(srcTex, target)
+ctx.gl, ctx.engine, ctx.input /*texture*/, ctx.output /*target*/, ctx.time /*s since start*/, ctx.dt,
+ctx.size /*{w:960,h:540}*/, ctx.frameId, ctx.videoTime, ctx.aspect /*16/9*/
+ctx.program(fragSrc) -> prog          // cached by source. The preamble (#version 300 es, precision, `in vec2 vUv;`,
+                                      // `out vec4 outColor;`) is added for you. `#include common` / `#include history` add helpers.
+ctx.draw(prog, uniforms, target = ctx.output, opts)
+  // uniforms: {uName: number | bool | [..] | Float32Array (mat3/mat4) | texture | target | {tex, unit} | {array: texArray}}
+  // opts: {blend: 'none'|'alpha'|'premult'|'add'|'screen'|'max'|'min'|'multiply', clear: [r,g,b,a],
+  //        scissor: [x, y, w, h] (target px, GL origin), colorMask: [r,g,b,a]}
+  // default blend: 'none' for targets, 'alpha' for the screen (overlay)
+ctx.target(w, h, {format: 'rgba8'|'r8'|'rg8'|'rgba16f'|'r16f', filter: 'linear'|'nearest', wrap: 'clamp'|'repeat'|'mirror', mipmap})
+  -> {tex, fbo, w, h, clear(rgba), resize(w, h), mips(), dispose()}   // tool-owned, freed with the tool; 16f falls back to 8-bit if not renderable
+ctx.copy(srcTex, target); ctx.clear(target, rgba); ctx.toUv(p) -> [x, 1 - y]
 ```
-Standard uniforms auto-bound if declared: `uFrame, uDepth, uPlate, uHistory (sampler2DArray),
-uInput, uTime, uResolution (vec2 output px), uAspect, uHistoryCount`.
-UV convention: vUv (0,0) bottom-left in GL; tools get pointer coords in **video space 0..1 with
-(0,0) top-left**; helper `ctx.toUv(p) -> [x, 1-y]`.
+**Standard uniforms** are auto-bound when the shader DECLARES them (declare them yourself; unused ones cost
+nothing): `sampler2D uFrame, uDepth, uPlate, uInput; float uTime, uAspect, uVideoTime; vec2 uResolution
+(output px); sampler2DArray uHistory; float uHistoryHead, uHistoryCount, uHistorySize`. Values you pass in
+`uniforms` win over standard ones. `uInput` = the chain input of the pass being rendered.
+
+**GLSL includes** (gl.js): `#include common` → `PI, luma, hash12, hash22, vnoise, fbm, sdSegment, rgb2hsv,
+hsv2rgb, xform(mat3, uv), inside01(uv)`. `#include history` → declares `uHistory, uHistoryHead,
+uHistoryCount, uHistorySize` and `vec4 historyAt(vec2 uv, float framesAgo)` (fractional frames blend;
+0 = newest; clamped to the frames available). Do not also declare those uniforms yourself.
+
+**Conventions.** Shader uv: `vUv` (0,0) bottom-left, every engine texture is upright in it. Tools get
+pointer coords in **video space 0..1, (0,0) top-left** → `ctx.toUv(p)` = `[x, 1-y]`. Sizes in params are
+in video px (960x540 space). Aspect-correct distances: `(uv - c) * vec2(uAspect, 1.0)` or work in
+`vUv * vec2(960, 540)`.
+
+**Persistent paint masks** (`brush.js`, see freeze/erase): `const mask = createPaintMask(ctx, {scale: 0.5,
+feather: 0.6})` = RGBA8 target with 4 independent channels. `mask.begin(ch)` on pointer down,
+`mask.stroke(x, y, radiusPx, {channel, strength, erase})` on down/move (draws a soft capsule from the previous
+point with MAX blending — no ping-pong needed; `erase: true` uses MIN), `mask.end(ch)` on up,
+`mask.clear(ch | -1)`. Each channel is **world-locked**: stored in the coordinates of the video frame its
+first stroke started on, so in the shader sample it with `vec2 mu = xform(uMaskM, vUv);
+float m = texture(uMask, mu).r * inside01(mu);` passing `uMaskM: mask.matrix(ch)`. Tip: composite with
+`smoothstep(0.0, 0.6, m)` so overlapping passes have a solid interior. `brushRadius(ev, diameter)` = radius
+in video px (hands: closer = bigger); `drawBrushCursor(ctx, p, radiusPx, {color, fill, alpha, pulse})` in
+`overlay()`. Your own feedback effects (read previous state, write new) need two targets you swap
+(`ctx.draw(prog, {uPrev: a.tex}, b); [a, b] = [b, a]`): never sample the target you are drawing into.
+
+**History.** `#include history` then `historyAt(vUv, framesAgo)`; or bind `{array: engine.tex.history}`
+and use `engine.historyLayer(n)`. The ring only advances when a new video frame is decoded (paused = frozen;
+slower `setRate` = more history per second). It is 480 wide: fine for ghosts/echo, soft for full-frame use.
+
+**Camera motion.** `engine.motion.matrix(engine.motion.frameIndex, f)` maps current GL uv to frame `f`'s
+uv: use it to keep anything you anchor at frame `f` stuck to the scene (freeze snapshots do this).
 
 ## Input API (input.js)
-Hands come from the webcam (mirrored so moving your right hand right moves right on screen).
-Mouse/trackpad/touch is a full fallback so every tool works without a camera.
+Hands come from the webcam (mirrored, so moving your right hand right moves right on screen). The central
+76% of the camera view maps to the canvas so edges are easy to reach. Mouse/trackpad/touch is a full
+fallback, so every tool works without a camera.
 ```js
-engine.input.hands  // [{ id:'L'|'R', present, x, y /*index-tip, video space*/, pinch /*bool*/, pinchStrength 0..1,
-                    //    palmOpen /*bool*/, fist, z /*0 far..1 near, from palm size, smoothed*/, roll /*radians*/,
-                    //    pointing /*index only extended*/, landmarks /*21 pts video space*/, vx, vy /*velocity*/ }]
-engine.input.primary   // the hand currently driving the tool (or the mouse pseudo-hand)
-// event stream delivered to the ACTIVE tool's handlers (and engine 'input' event):
-tool.onPointer(ev)  // ev = {type:'hover'|'down'|'move'|'up', x, y, z, hand, pressure, source:'hand'|'mouse'}
-                    //   down/up = pinch start/end (mouse: button), move while pinched
-tool.onGesture(ev)  // ev = {type:'twohand-start'|'twohand-move'|'twohand-end', a:{x,y}, b:{x,y}, dist, angle, center}
-                    //      {type:'palm-hold'} (open palm held 0.8 s)  {type:'swipe', dir:'left'|'right'|'up'|'down'}
-                    //      {type:'roll', delta} wrist rotation while hand open {type:'wheel', delta} (mouse)
+await engine.input.start({ onProgress(p0to1, msg) {} })  // camera + HandLandmarker (GPU, CPU fallback); idempotent.
+                                                         // Rejects (camera denied/unavailable) → stays in mouse mode.
+engine.input.stop(); engine.input.status  // 'off'|'starting'|'ready'|'denied'|'error'
+engine.input.mode     // 'hands' | 'mouse';  engine.input.delegate 'GPU'|'CPU';  engine.input.detectHz;  engine.input.cameraVideo
+engine.input.hands    // [L, R, mouse]: { id:'L'|'R'|'mouse', source:'hand'|'mouse', present, inside,
+                      //   x, y   /* cursor = pinch point (midpoint of thumb & index tips), video space, one-euro filtered */,
+                      //   tip:{x,y} /* index fingertip */, pinch /*bool, hysteresis*/, pinchStrength 0..1,
+                      //   palmOpen, fist, pointing, z /*0 far..1 near, palm size, smoothed; mouse: 0.5*/,
+                      //   roll /*radians, unwrapped, 0 = fingers up, + clockwise*/, vx, vy /*video units/s*/,
+                      //   landmarks /*21 x {x,y,z} video space*/, palmHold 0..1, fistHold 0..1 }
+engine.input.primary  // the hand (or mouse pseudo-hand) currently driving the tool
+engine.input.pointerDown, engine.input.twohand   // bools
+engine.input.cancel() // end the current stroke/gesture (engine calls it on tool switch)
 ```
-Global gestures handled by the UI, not tools: open-palm **swipe left/right** = previous/next tool;
-**both palms open held 1 s** = reset all; fist held = pause/play. Keyboard: 1–9 tools, Z undo (reset
-active tool), Space play/pause, R reset all, ←/→ clips, S snapshot, C record.
-One-euro filtering + hysteresis on pinch; coordinates jitter-free.
+Events go to the ACTIVE tool's handlers and to `engine.on('input' | 'gesture')`:
+```js
+tool.onPointer(ev)  // {type:'hover'|'down'|'move'|'up', x, y, z, hand:'L'|'R'|'mouse', source:'hand'|'mouse',
+                    //  pressure, vx, vy, inside, t, cancelled?}
+                    //  down/up = pinch start/end (mouse: left button, touch: one finger). 'up' with cancelled:true
+                    //  when a second hand joins (two-hand gesture) or the tool is switched.
+tool.onGesture(ev)  // {type:'twohand-start'|'twohand-move'|'twohand-end', a:{x,y}, b:{x,y}, dist /*video widths*/,
+                    //    angle, center:{x,y}, scale /*dist/startDist*/, rotation /*angle - startAngle*/, source}
+                    //  {type:'palm-hold', hand, x, y, both}   open palm held still 0.8 s
+                    //  {type:'fist-hold', hand, x, y}         fist held 0.6 s
+                    //  {type:'swipe', dir:'left'|'right'|'up'|'down', hand, speed}   fast open-palm flick
+                    //  {type:'roll', delta, angle, hand, x, y}  wrist rotation while the palm is open
+                    //  {type:'wheel', delta /*+1 per notch, + = down*/, x, y, ctrl, shift}  (mouse)
+```
+Two hands pinching = two-hand gesture (the painting hand gets `up {cancelled}` and must re-pinch).
+Mouse emulation: left-drag = pinch; wheel = wheel; **shift-drag** = two-hand around the press point
+(horizontal = spread/scale, vertical = rotate); two-finger touch = real two-hand gesture.
+Global gestures are handled by the UI (it reads `engine.input.hands` / the 'gesture' event), not tools:
+open-palm swipe left/right = previous/next tool; both palms open held 1 s = reset all; fist held = pause/play.
+Keyboard: 1–9 tools, Z undo (reset active tool), Space play/pause, R reset all, ←/→ clips, S snapshot, C record.
+Tools may use swipe up/down, roll, palm-hold and wheel freely.
 
 ## Tool module contract (site/studio/tools/<id>.js)
 ```js
 export default {
-  id: 'freeze', name: 'Freeze', icon: '<svg ...>' /*24x24 stroke icon, currentColor*/,
+  id: 'freeze', name: 'Freeze', icon: '<svg viewBox="0 0 24 24" ...>' /*24x24 stroke icon, currentColor*/,
   tagline: 'Pinch and paint to stop time',
-  hints: [{ gesture: 'pinch-drag', text: 'Pinch & paint to freeze' }, { gesture: 'palm', text: 'Open palm to clear' }],
-  create(engine, ctx) {            // ctx = pass context factory, see above
+  hints: [{ gesture: 'pinch-drag'|'palm'|'point'|'fist'|'two-hand'|'roll'|'swipe', text: 'Pinch & paint to freeze' }],
+  create(engine, ctx) {            // ctx = this tool's pass context (allocate targets here or lazily)
+    const params = [{ id: 'size', label: 'Brush', min: 20, max: 260, step: 1, value: 90 }];
     return {
+      params,                        // UI shows a slider per param, writes param.value and calls setParam
+      setParam(id, v) {},            // read params[i].value live; setParam is a notification
       activate() {}, deactivate() {},
       onPointer(ev) {}, onGesture(ev) {},
-      isActiveLayer() { return hasState; },   // true → render() runs every frame even when not the active tool
-      render(ctx) {},                // MUST write ctx.output (copy input if nothing to do)
-      overlay(ctx) {},               // optional cursor/brush preview, only while active
-      reset() {}, dispose() {},
-      params: [{ id:'size', label:'Brush', min, max, value }]  // optional, UI shows a tiny slider
+      isActiveLayer() { return hasState; },   // true → render() runs every frame even when not active.
+                                              // The UI polls it (~180 ms) for the layer chips: keep it cheap.
+      render(ctx) {},                // MUST write ctx.output (ctx.copy(ctx.input, ctx.output) if nothing to do)
+      overlay(ctx) {},               // optional cursor/brush preview, only while active, drawn on the screen
+      reset() {}, dispose() {},      // reset: animate out if you like, then isActiveLayer() → false
+      onClip(entry) {},              // optional: a new clip was loaded
     };
   }
 };
 ```
-Rules: tools never touch the DOM except via engine events; no per-frame GPU→CPU readbacks (a single
-throttled readPixels on pointer down is OK); 60 fps target on a laptop iGPU at 960x540; soft edges
-everywhere (no hard aliasing); every interaction eased.
+Rules: tools never touch the DOM; no per-frame GPU→CPU readbacks (a single throttled readPixels on pointer
+down is OK); 60 fps target on a laptop iGPU at 960x540 (keep work proportional to what is painted:
+scissor, low-res masks); soft edges everywhere; every interaction eased. `palm-hold` = clear/reset your
+tool (with a short fade) is the shared convention; `wheel` and `twohand-move.scale` = brush size.
 
 ## Tool roster (each has a GitHub issue)
 freeze (Time Brush), erase (Vanish), clone (Clone), light (Hand Light), parallax (Look Around),

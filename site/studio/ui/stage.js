@@ -3,6 +3,8 @@ import { $, $$, h, ICONS, clamp, store, glyph } from './kit.js';
 import { createHandsFx } from './hands-fx.js';
 import { createCoach, createWatch } from './coach.js';
 import { createShowcase } from './showcase.js';
+import { createSound } from './sound.js';
+import { createShare } from './share.js';
 
 // Keyboard: 1-9, then 0, -, = for tools 10-12, then Q W E for tools 13-15 (R is reset all); [ ] cycle through all of them.
 export const TOOL_KEYS = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '-', '=', 'Q', 'W', 'E'];
@@ -19,6 +21,7 @@ export function createStage({ engine, tools, chain, clips, handsMode, onEnableHa
   const watch = createWatch();
   const coach = createCoach($('#coach'), { watch, isHands: () => hands });
   createHandsFx($('#handsfx'), engine);
+  const sound = createSound(engine);
   document.body.dataset.input = hands ? 'hands' : 'mouse';
 
   // ───────── tools / dock (engine gets them in pass-chain order, the dock shows dock order)
@@ -230,23 +233,21 @@ export function createStage({ engine, tools, chain, clips, handsMode, onEnableHa
   function togglePlay() { engine.video.paused ? engine.play() : engine.pause(); setTimeout(syncPlay, 30); }
   const dl = (blob, name) => { const a = h('a', { href: URL.createObjectURL(blob), download: name }); document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 4000); };
   const stamp = () => (clips[clipIdx]?.id || 'clip') + '-' + new Date().toISOString().slice(11, 19).replace(/:/g, '');
-  async function snapshot() {
-    try { const blob = await engine.snapshot(); $('#flash').classList.remove('go'); void $('#flash').offsetWidth; $('#flash').classList.add('go'); const u = URL.createObjectURL(blob); dl(blob, `inframe-${stamp()}.png`); toast('Snapshot saved', u); setTimeout(() => URL.revokeObjectURL(u), 5000); } catch (e) { toast('Snapshot failed'); console.warn(e); }
-  }
-  let rec = null, recTimer = 0, recStart = 0;
+  const flashEl = $('#flash');
+  const share = createShare({ engine, toast, stamp, flash: () => { flashEl.classList.remove('go'); void flashEl.offsetWidth; flashEl.classList.add('go'); sound.play('tick'); } });
+  async function snapshot() { try { await share.snapshot(); } catch (e) { toast('Snapshot failed'); console.warn(e); } }
+  let recTimer = 0, recStart = 0;
+  function recUi(on) { clearInterval(recTimer); $('#recPill').hidden = !on; recBtn.classList.toggle('rec', on); recBtn.innerHTML = on ? ICONS.stop : ICONS.rec; }
   function toggleRecord() {
-    if (rec) { rec.stop(); return; }
+    if (share.recording) { share.stop(); return; }
     try {
-      const stream = engine.captureStream(30); const types = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'];
-      const mimeType = types.find(t => window.MediaRecorder?.isTypeSupported?.(t));
-      const mr = new MediaRecorder(stream, mimeType ? { mimeType, videoBitsPerSecond: 8e6 } : undefined); const chunks = [];
-      mr.ondataavailable = e => e.data?.size && chunks.push(e.data);
-      mr.onstop = () => { clearInterval(recTimer); $('#recPill').hidden = true; recBtn.classList.remove('rec'); recBtn.innerHTML = ICONS.rec; rec = null; const blob = new Blob(chunks, { type: 'video/webm' }); dl(blob, `inframe-${stamp()}.webm`); toast('Recording saved'); };
-      mr.start(250); rec = mr; recStart = performance.now();
-      $('#recPill').hidden = false; recBtn.classList.add('rec'); recBtn.innerHTML = ICONS.stop;
+      share.start({ onStop: () => recUi(false) }); recStart = performance.now(); recUi(true);
       recTimer = setInterval(() => { const s = Math.floor((performance.now() - recStart) / 1000); $('#recTime').textContent = String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0'); }, 250); $('#recTime').textContent = '00:00';
-    } catch (e) { console.warn(e); toast('Recording is not supported here'); }
+    } catch (e) { console.warn(e); recUi(false); toast('Recording is not supported here'); }
   }
+  const muteBtn = $('#muteBtn');
+  const syncMute = () => { muteBtn.innerHTML = sound.muted ? ICONS.mute : ICONS.sound; muteBtn.classList.toggle('muted', sound.muted); muteBtn.setAttribute('aria-pressed', String(sound.muted)); muteBtn.dataset.tip = 'Sound ' + (sound.muted ? 'off' : 'on') + '  M'; };
+  sound.onChange(syncMute); syncMute(); muteBtn.onclick = () => sound.toggle();
   function resetAll() { engine.resetAll(); toast('Everything reset'); }
   function clearTool() { engine.resetTool(activeId); watch.mark('palm'); toast(byId.get(activeId).name + ' cleared'); }
   playBtn.onclick = togglePlay; $('#snapBtn').onclick = snapshot; recBtn.onclick = toggleRecord; $('#resetBtn').onclick = resetAll;
@@ -279,6 +280,7 @@ export function createStage({ engine, tools, chain, clips, handsMode, onEnableHa
     else if (k === ']') step(1); else if (k === '[') step(-1);
     else if (k === 's' || k === 'S') snapshot(); else if (k === 'c' || k === 'C') toggleRecord();
     else if (k === 'f' || k === 'F') toggleFs();
+    else if (k === 'm' || k === 'M') { sound.toggle(); toast(sound.muted ? 'Sound off' : 'Sound on'); }
     else if (k === 'd' || k === 'D') { if (showcase) showcase.active ? showcase.stop('key') : showcase.start(); }
     else if (k === 'h' || k === 'H' || k === '?') openHelp();
     else if (k === 'Escape') { if (!helpEl.hidden) openHelp(false); else coach.hide(); }
@@ -405,7 +407,7 @@ export function createStage({ engine, tools, chain, clips, handsMode, onEnableHa
   }
 
   const api = {
-    setTool, toast, setHands(v) { hands = v; document.body.dataset.input = v ? 'hands' : 'mouse'; noHandT = 0; },
+    setTool, toast, sound, share, setHands(v) { hands = v; document.body.dataset.input = v ? 'hands' : 'mouse'; noHandT = 0; },
     destroy() { destroyed = true; offs.forEach(o => o?.()); },
     get activeId() { return activeId; }, setClip, step, showcase, softReset, prefetch,
   };

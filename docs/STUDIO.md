@@ -235,3 +235,11 @@ popout (Pull it out of the frame), lens (Magnifier), grade (Day ↔ Night).
   tools with synthetic PointerEvents (isTrusted = false); any trusted pointer/key/wheel/touch or a hand in view stops
   it and resets the stage. Scenes live in `scenes` in ui/showcase.js.
 - `?debug=1` shows fps, CPU ms, quality, hand detection rate and how many layers are in the chain.
+- Sound (`ui/sound.js`): fully synthesized WebAudio, no files. Inferred from engine events only ('tool' tick, 'input' down/up press/lift,
+  'gesture' palm-hold whoosh, 'reset'); per-tool signatures (freeze shimmer, vanish dissolve, neon hum+buzz, portal whoosh, light tink, liquify drip,
+  rewind swoosh, rain bed while the weather layer is up) keyed off `engine.activeToolId`. The AudioContext is created after the first trusted
+  gesture; everything is rate-limited and quiet. Mute: speaker button in the actions bar or `M`, persisted as `inframe.muted`. The showcase is
+  audible only when unmuted. `stage.sound.stats` counts nodes/sounds (for tests).
+- Share (`ui/share.js`): `S` = flash + thumbnail toast (click to download PNG); `C` records a 2D canvas mirroring the engine canvas each frame,
+  then opens a result sheet (preview, Download, Share where `navigator.canShare({files})`). Exports (and only exports) carry a small
+  "Made with Inframe" watermark.

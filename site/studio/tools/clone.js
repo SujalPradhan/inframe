@@ -1,0 +1,608 @@
+// Clone — pinch a person or object and drag: a LIVE copy of it peels off your hand and keeps
+// moving with the video; release to place it. Up to 8 clones form a crowd.
+//
+// How it works (all on the GPU, one throttled readback on pinch-down):
+//  - pinch-down samples depth around the point and builds a soft matte from "pixels near that depth
+//    that differ from the clean plate" (the moving foreground thing), limited to a resizable radius.
+//    If nothing moves there (a bench, a car) it falls back to the depth band alone.
+//  - a tiny tracker (16x1 float texture, updated on every new video frame) follows the centroid of
+//    that matte, so the clone repeats whatever the original does, from wherever you put it.
+//  - each clone's window of the current frame is cut out into an atlas tile with a soft matte;
+//    the composite pass pastes the tiles with perspective scale (depth at the destination vs the
+//    source, coarse ground-depth map read once on pinch-down), a soft contact shadow, and
+//    occlusion by scene pixels nearer than the clone.
+//  - palm-hold dissolves every clone into dust.
+const MAXC = 8;
+const TS = 320;                    // atlas tile size
+const ATLAS_W = TS * 4, ATLAS_H = TS * 2;
+const ROW_H = 108;
+const WINDOW = 2.6;                // patch window = WINDOW * radius (video px)
+const POOF_S = 0.9;
+
+const COMMON = `
+const vec2 VID = vec2(960.0, 540.0);
+const float TILE = 320.0;
+uniform sampler2D uFrame, uDepth, uPlate;
+// depth values are small and compressed (people ~0.15, trees ~0.04, near ground ~1): compare in log space
+float dBand(float d, float d0) { return 1.0 - smoothstep(0.30, 0.65, abs(log((d + 0.03) / (d0 + 0.03)))); }
+// how far a pixel sticks out of the ground/background at its own image row (uRow = farthest depth per row)
+uniform sampler2D uRow;
+float stick(vec2 uv, float d) {
+  float g = texture(uRow, vec2(0.5, uv.y)).r;
+  return smoothstep(0.10, 0.28, log((d + 0.03) / (g + 0.03)));
+}
+float difAt(vec2 uv) { return length(texture(uFrame, uv).rgb - texture(uPlate, uv).rgb); }
+float difStep(float d) { return smoothstep(0.035, 0.10, d); }
+// how much a pixel looks like "the moving thing at depth d0" (mode 1: depth band only)
+float difBlur(vec2 uv) {
+  vec2 px = 2.5 / VID;
+  vec3 a = texture(uFrame, uv).rgb + texture(uFrame, uv + vec2(px.x, 0.0)).rgb + texture(uFrame, uv - vec2(px.x, 0.0)).rgb
+         + texture(uFrame, uv + vec2(0.0, px.y)).rgb + texture(uFrame, uv - vec2(0.0, px.y)).rgb;
+  vec3 b = texture(uPlate, uv).rgb + texture(uPlate, uv + vec2(px.x, 0.0)).rgb + texture(uPlate, uv - vec2(px.x, 0.0)).rgb
+         + texture(uPlate, uv + vec2(0.0, px.y)).rgb + texture(uPlate, uv - vec2(0.0, px.y)).rgb;
+  return length(a - b) / 5.0;
+}
+float fgMask(vec2 uv, float d0, float mode) {
+  float d = texture(uDepth, uv).r;
+  float dm = dBand(d, d0);
+  if (dm <= 0.0) return 0.0;
+  float df = difStep(difBlur(uv));
+  // moving things (they differ from the clean plate) count fully; static things only in 'static' mode
+  return dm * max(stick(uv, d), 0.9 * df) * mix(0.3 + 0.7 * df, 1.0, mode);
+}
+`;
+
+// ---- tracker: per clone 2 texels: A=(cx,cy,d0,cov) B=(sx,sy,mode,0); centre in the pickup frame's GL uv
+const UPDATE_FS = `
+#include common
+${COMMON}
+uniform sampler2D uPrev;
+uniform mat3 uMinv[8];       // pickup frame uv -> current frame uv
+uniform vec4 uPar[8];        // R px, active, init (0 none, 1 fresh, 2 recentre), 0
+uniform vec2 uInit[8];
+void main() {
+  int x = int(gl_FragCoord.x);
+  int i = x >> 1;
+  bool second = (x & 1) == 1;
+  vec4 A = texelFetch(uPrev, ivec2(2 * i, 0), 0);
+  vec4 B = texelFetch(uPrev, ivec2(2 * i + 1, 0), 0);
+  vec4 par = uPar[i];
+  if (par.y < 0.5) { outColor = second ? B : A; return; }
+  float R = par.x;
+  vec2 c = A.xy; float d0 = A.z; float mode = B.z;
+  bool fresh = par.z > 0.5 && par.z < 1.5;
+  if (par.z > 0.5) c = uInit[i];
+  if (fresh) {
+    float s = 0.0;
+    for (int dy = -2; dy <= 2; dy++) for (int dx = -2; dx <= 2; dx++)
+      s += texture(uDepth, c + vec2(float(dx), float(dy)) * 3.0 / VID).r;
+    d0 = s / 25.0; mode = 0.0;
+  }
+  mat3 Mi = uMinv[i];
+  float sw = 0.0, sm = 0.0, mx = 0.0, my = 0.0, mxx = 0.0, myy = 0.0, md = 0.0, bot = 9999.0;
+  for (int j = 0; j < 12; j++) {
+    for (int k = 0; k < 12; k++) {
+      vec2 o = (vec2(float(k), float(j)) + 0.5) / 6.0 - 1.0;
+      float w = 1.0 - smoothstep(0.6, 1.0, length(o));
+      if (w <= 0.0) continue;
+      vec2 off = vec2(o.x, o.y * 1.25) * R;     // a little taller than wide: people are
+      vec2 uv = xform(Mi, c + off / VID);
+      float m = fgMask(uv, d0, fresh ? 0.0 : mode) * inside01(uv) * w;
+      sw += w; sm += m;
+      mx += m * off.x; my += m * off.y; mxx += m * off.x * off.x; myy += m * off.y * off.y;
+      md += m * texture(uDepth, uv).r;
+      if (m > 0.45 * w) bot = min(bot, off.y);
+    }
+  }
+  float cov = sm / max(sw, 1e-3);
+  float sx = B.x, sy = B.y, bw = B.w;
+  if (bot < 9000.0) bw = fresh ? bot : mix(B.w, bot, 0.35);
+  else if (fresh) bw = -0.8 * R;
+  if (fresh) {
+    mode = cov < 0.035 ? 1.0 : 0.0;
+    sx = 0.28 * R; sy = 0.3 * R;
+  }
+  if (mode < 0.5 && sm > 0.9) {
+    vec2 mean = vec2(mx, my) / sm;
+    float k = fresh ? 0.0 : 0.55;
+    c += mean / VID * k;
+    float vx = sqrt(max(mxx / sm - mean.x * mean.x, 0.0)), vy = sqrt(max(myy / sm - mean.y * mean.y, 0.0));
+    float ks = fresh ? 1.0 : 0.3;
+    sx = mix(sx, vx, ks); sy = mix(sy, vy, ks);
+    d0 = mix(d0, md / sm, fresh ? 0.0 : 0.08);
+  }
+  c = clamp(c, vec2(-0.3), vec2(1.3));
+  float covS = fresh ? cov : mix(A.w, cov, 0.5);
+  outColor = second ? vec4(sx, sy, mode, bw) : vec4(c, d0, covS);
+}`;
+
+// ---- patch: the clone's window of the current frame, premultiplied, with a soft matte
+const PATCH_FS = `
+#include common
+${COMMON}
+uniform sampler2D uState;
+uniform mat3 uMi;
+uniform float uIdx, uR;
+uniform vec2 uTile;
+float fgSoft(vec2 uv, float d0, float mode) {
+  vec2 px = 1.0 / VID;
+  float d = texture(uDepth, uv).r;
+  d = (d * 2.0 + texture(uDepth, uv + vec2(2.0, 0.0) * px).r + texture(uDepth, uv - vec2(2.0, 0.0) * px).r
+     + texture(uDepth, uv + vec2(0.0, 2.0) * px).r + texture(uDepth, uv - vec2(0.0, 2.0) * px).r) / 6.0;
+  float dm = dBand(d, d0);
+  if (dm <= 0.0) return 0.0;
+  float st = stick(uv, d);
+  if (mode > 0.5) return dm * max(st, 0.9);
+  float c0 = difStep(difAt(uv)) * 2.0;
+  for (int k = 0; k < 6; k++) {
+    float a = float(k) * 1.0472;
+    c0 += difStep(difAt(uv + vec2(cos(a), sin(a)) * 3.0 * px));
+  }
+  c0 /= 8.0;
+  float dfS = smoothstep(0.35, 0.75, c0);
+  float dfFill = dfS;
+  // pixels that look static: look further around for changed pixels (fills the inside of a dark shirt)
+  if (dfS < 0.9) {
+    float l = 0.0;
+    for (int k = 0; k < 8; k++) {
+      float a = float(k) * 0.7854 + 0.3;
+      l += difStep(difAt(uv + vec2(cos(a), sin(a)) * 11.0 * px));
+    }
+    l /= 8.0;
+    float f = smoothstep(0.2, 0.5, l);
+    if (f < 0.9) {
+      float l2 = 0.0;
+      for (int k = 0; k < 8; k++) {
+        float a = float(k) * 0.7854 + 0.6;
+        l2 += difStep(difAt(uv + vec2(cos(a), sin(a)) * 24.0 * px));
+      }
+      f = max(f, smoothstep(0.2, 0.5, l2 / 8.0));
+    }
+    dfFill = max(dfS, f);
+  }
+  float base = max(st, 0.9 * dfS);
+  // things that do not differ from the clean plate (poles, fences) fade out of the matte
+  return smoothstep(0.3, 0.7, dm * base * (0.55 + 0.45 * dfFill));
+}
+void main() {
+  vec2 pu = (gl_FragCoord.xy - uTile) / TILE;
+  int i = int(uIdx + 0.5);
+  vec4 A = texelFetch(uState, ivec2(2 * i, 0), 0);
+  vec4 B = texelFetch(uState, ivec2(2 * i + 1, 0), 0);
+  vec2 off = (pu - 0.5) * uR * ${WINDOW.toFixed(2)};
+  vec2 uv = xform(uMi, A.xy + off / VID);
+  float w = 1.0 - smoothstep(0.78, 1.0, length(vec2(off.x, off.y * 0.8)) / uR);
+  float m = fgSoft(uv, A.z, B.z) * w * inside01(uv);
+  outColor = vec4(texture(uFrame, uv).rgb * m, m);
+}`;
+
+// ---- farthest depth along each image row (the ground / background profile)
+const ROW_FS = `
+uniform sampler2D uDepth;
+void main() {
+  float mn = 1.0;
+  for (int i = 0; i < 40; i++) mn = min(mn, texture(uDepth, vec2((float(i) + 0.5) / 40.0, vUv.y)).r);
+  outColor = vec4(mn, 0.0, 0.0, 1.0);
+}`;
+
+// ---- composite
+const COMPOSITE_FS = `
+#include common
+${COMMON}
+uniform sampler2D uInput, uAtlas, uState;
+uniform mat3 uMinv[8];
+uniform vec4 uC0[8];   // dest anchor (GL uv), scale, appear
+uniform vec4 uC1[8];   // flip, depth ratio, lift, poof
+uniform vec4 uC2[8];   // pickup point now (GL uv), radius px, landing puff 1..0
+uniform float uOrd[8];
+uniform float uN;
+uniform float uTime;
+const vec2 ATLAS = vec2(${ATLAS_W}.0, ${ATLAS_H}.0);
+void main() {
+  vec2 uv = vUv;
+  vec3 col = texture(uInput, uv).rgb;
+  for (int k = 0; k < 8; k++) {
+    if (float(k) >= uN) break;
+    int i = int(uOrd[k] + 0.5);
+    vec4 c0 = uC0[i], c1 = uC1[i], c2 = uC2[i];
+    float appear = c0.w;
+    if (appear <= 0.002) continue;
+    float lift = c1.z, poof = c1.w, R = c2.z;
+    float s = c0.z * (1.0 + 0.05 * lift);
+    vec4 A = texelFetch(uState, ivec2(2 * i, 0), 0);
+    vec4 B = texelFetch(uState, ivec2(2 * i + 1, 0), 0);
+    vec2 cCur = xform(uMinv[i], A.xy);
+    vec2 centerDest = c0.xy + (cCur - c2.xy) * s;
+    float present = smoothstep(0.008, 0.05, A.w);
+
+    // contact shadow under the feet
+    float cut = smoothstep(0.7, 0.92, -B.w / (1.25 * R));
+    vec2 feet = centerDest + vec2(0.0, B.w * s / VID.y);
+    feet += vec2(lift * 9.0, -lift * 7.0) / VID;
+    vec2 pxp = (uv - feet) * VID;
+    float rx = max(1.5 * B.x, 0.2 * R) * s * (1.0 + 0.3 * lift);
+    float ry = rx * 0.28;
+    vec2 q = pxp / vec2(rx, ry);
+    float e = dot(q, q);
+    float sh = exp(-e * 1.3) * 0.62 + exp(-e * 7.0) * 0.5;
+    col *= 1.0 - clamp(sh * 0.62 * appear * present * (1.0 - 0.4 * lift) * (1.0 - poof) * (1.0 - 0.7 * cut), 0.0, 0.85);
+
+    // little dust ring where it lands
+    float land = c2.w;
+    if (land > 0.0) {
+      float t = 1.0 - land;
+      vec2 q2 = pxp / (vec2(rx, ry * 1.5) * (1.0 + 1.6 * t));
+      float rr = length(q2);
+      float puffs = 0.55 + 0.45 * vnoise(pxp * 0.13 + vec2(float(i) * 7.0, 0.0));
+      float ringv = smoothstep(0.32, 0.0, abs(rr - 1.0)) * land * land * puffs;
+      col = mix(col, vec3(0.86, 0.82, 0.74), clamp(ringv * 0.55 * appear * present, 0.0, 0.6));
+    }
+
+    // body
+    vec2 base = centerDest + vec2(0.0, lift * 16.0 / VID.y);
+    vec2 rel = (uv - base) * VID / s;
+    rel.x *= c1.x;
+    float S = R * ${WINDOW.toFixed(2)};
+    vec2 pu = 0.5 + rel / S;
+    if (pu.x < 0.015 || pu.x > 0.985 || pu.y < 0.015 || pu.y > 0.985) continue;
+    vec2 tile = vec2(mod(float(i), 4.0), floor(float(i) / 4.0)) * TILE;
+    vec2 tuv = (tile + pu * TILE) / ATLAS;
+    vec4 pc = texture(uAtlas, tuv);
+    float a = pc.a;
+    float glow = 0.0;
+    if (lift > 0.02) {
+      vec2 o = vec2(3.5 / S);
+      float mx = max(max(texture(uAtlas, tuv + vec2(o.x, 0.0) * TILE / ATLAS).a, texture(uAtlas, tuv - vec2(o.x, 0.0) * TILE / ATLAS).a),
+                     max(texture(uAtlas, tuv + vec2(0.0, o.y) * TILE / ATLAS).a, texture(uAtlas, tuv - vec2(0.0, o.y) * TILE / ATLAS).a));
+      glow = clamp(mx - a, 0.0, 1.0) * lift;
+    }
+    // dissolve into dust
+    float dust = 0.0;
+    float keep = 1.0;
+    if (poof > 0.0) {
+      float n = fbm(pu * 7.0 + float(i) * 3.1);
+      keep = 1.0 - smoothstep(n - 0.1, n + 0.1, poof * 1.3 - 0.15);
+      vec2 pd = 0.5 + (pu - 0.5) / (1.0 + 0.45 * poof) + vec2(0.0, -0.12 * poof);
+      vec2 td = (tile + pd * TILE) / ATLAS;
+      float da = (texture(uAtlas, td).a + texture(uAtlas, td + vec2(0.05, 0.0) * TILE / ATLAS).a
+                + texture(uAtlas, td - vec2(0.05, 0.0) * TILE / ATLAS).a + texture(uAtlas, td + vec2(0.0, 0.05) * TILE / ATLAS).a
+                + texture(uAtlas, td - vec2(0.0, 0.05) * TILE / ATLAS).a) * 0.2;
+      float n2 = smoothstep(0.3, 0.7, fbm(pd * 10.0 + vec2(float(i) * 5.0, uTime * 0.6)));
+      dust = da * n2 * sin(3.14159 * clamp(poof * 1.05, 0.0, 1.0));
+      a *= keep;
+    }
+    if (a < 0.002 && glow < 0.002 && dust < 0.002) continue;
+    // occlusion by nearer scene pixels (fades while the clone is held in your hand)
+    float cloneD = (A.z + 0.03) * c1.y * (1.0 + 0.3 * lift);
+    vec2 dp = vec2(2.0) / VID;
+    float sd = (texture(uDepth, uv).r * 2.0 + texture(uDepth, uv + vec2(dp.x, 0.0)).r + texture(uDepth, uv - vec2(dp.x, 0.0)).r
+              + texture(uDepth, uv + vec2(0.0, dp.y)).r + texture(uDepth, uv - vec2(0.0, dp.y)).r) / 6.0;
+    float occ = smoothstep(0.2, 0.5, log((sd + 0.03) / cloneD)) * (1.0 - lift);
+    float aa = a * appear * (1.0 - occ);
+    vec3 rgb = pc.rgb / max(pc.a, 1e-3);
+    col = mix(col, rgb, clamp(aa, 0.0, 1.0));
+    col += vec3(0.45, 0.82, 1.0) * glow * 0.7 * appear;
+    vec3 dustCol = vec3(0.88, 0.84, 0.78) * (0.65 + 0.35 * luma(col) * 1.5);
+    col = mix(col, dustCol, clamp(dust * 0.85, 0.0, 1.0));
+  }
+  outColor = vec4(col, 1.0);
+}`;
+
+// ---- overlay: hover silhouette of what you would pick up; tether + rings while a clone is held
+const OVERLAY_FS = `
+#include common
+${COMMON}
+uniform vec2 uResolution;
+uniform vec2 uCur, uSrc;       // GL uv
+uniform float uR, uScale, uHeld, uAlpha, uTime, uPulse, uMirror, uSil;
+float ring(float d, float r, float w) { return smoothstep(w + 1.0, 0.0, abs(d - r)); }
+void main() {
+  vec2 px = vUv * uResolution;
+  float k = uResolution.x / 960.0;
+  vec2 cur = uCur * uResolution;
+  float r = uR * k;
+  float d = length(px - cur);
+  vec3 tint = vec3(0.55, 0.9, 1.0);
+  float a = 0.0; vec3 col = tint;
+  if (uHeld < 0.5) {
+    // silhouette of what would be picked
+    float inside = 1.0 - smoothstep(r * 0.78, r, d);
+    if (inside > 0.0) {
+      float d0 = 0.0;
+      for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) d0 += texture(uDepth, uCur + vec2(float(i), float(j)) * 4.0 / VID).r;
+      d0 /= 9.0;
+      vec2 e = vec2(2.2) / uResolution;
+      float m = fgMask(vUv, d0, 0.0);
+      float mn = min(min(fgMask(vUv + vec2(e.x, 0.0), d0, 0.0), fgMask(vUv - vec2(e.x, 0.0), d0, 0.0)),
+                     min(fgMask(vUv + vec2(0.0, e.y), d0, 0.0), fgMask(vUv - vec2(0.0, e.y), d0, 0.0)));
+      float rim = clamp(m - mn, 0.0, 1.0);
+      float sweep = 0.75 + 0.25 * sin(uTime * 4.0 - d * 0.05);
+      a = max(a, (m * 0.2 + rim * 0.75 * sweep) * inside * uSil);
+    }
+    float dash = step(0.5, fract(atan(px.y - cur.y, px.x - cur.x) * 6.0 / 3.14159 * 2.0 + uTime * 0.4));
+    a = max(a, ring(d, r, 1.2) * mix(0.55, 0.9, dash));
+    a = max(a, smoothstep(5.0, 0.0, abs(d - r)) * 0.12);
+    a = max(a, (1.0 - smoothstep(1.2, 2.8, d)) * 0.8);
+    float pr = r * (1.0 + uPulse * 0.7);
+    a = max(a, ring(d, pr, 1.5) * (1.0 - uPulse) * step(0.001, uPulse) * 0.8);
+  } else {
+    vec2 src = uSrc * uResolution;
+    float ds = length(px - src);
+    float rs = r;
+    float rd = r * uScale;
+    // dashed ring where it came from, a ring around the clone in your hand
+    float ang = atan(px.y - src.y, px.x - src.x);
+    float dash = step(0.5, fract(ang * 5.0 / 3.14159 + uTime * 0.3));
+    a = max(a, ring(ds, rs, 1.1) * 0.5 * dash);
+    a = max(a, (1.0 - smoothstep(2.0, 4.5, ds)) * 0.55);
+    a = max(a, ring(d, rd, 1.3) * 0.7);
+    a = max(a, smoothstep(6.0, 0.0, abs(d - rd)) * 0.12);
+    // tether
+    float dl = sdSegment(px, src, cur);
+    float len = length(cur - src);
+    float t = clamp(dot(px - src, cur - src) / max(dot(cur - src, cur - src), 1.0), 0.0, 1.0);
+    float td = step(0.5, fract(t * len / 14.0 - uTime * 1.5));
+    a = max(a, smoothstep(1.4, 0.0, dl) * 0.55 * td * smoothstep(8.0, 60.0, len));
+    if (uMirror > 0.5) {
+      vec2 c2 = cur + vec2(rd * 0.0, 0.0);
+      a = max(a, ring(length(px - c2), rd * 0.82, 1.0) * 0.35);
+    }
+  }
+  outColor = vec4(col, a * uAlpha);
+}`;
+
+const ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="8.5" cy="6.8" r="2.6"/><path d="M3.5 19v-3.4a5 5 0 0 1 10 0V19"/><path d="M15.2 5.2a2.3 2.3 0 1 1 0 4.4" stroke-dasharray="2.2 2.2"/><path d="M16.5 12.2a4.5 4.5 0 0 1 4 4.4V19" stroke-dasharray="2.2 2.2"/></svg>';
+
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+
+export default {
+  id: 'clone',
+  name: 'Clone',
+  icon: ICON,
+  tagline: 'Peel off a live copy and place it anywhere',
+  hints: [
+    { gesture: 'pinch-drag', text: 'Pinch a player or thing and drag a live copy out' },
+    { gesture: 'two-hand', text: 'Spread two hands (or wheel) to change the pick-up radius' },
+    { gesture: 'palm', text: 'Hold an open palm to dust them all away' },
+  ],
+  create(engine, ctx) {
+    const W = engine.size.w, H = engine.size.h;
+    const gl = ctx.gl;
+    const params = [
+      { id: 'size', label: 'Pick-up size', min: 60, max: 460, step: 1, value: 300 },
+      { id: 'mirror', label: 'Mirror copies (0/1)', min: 0, max: 1, step: 1, value: 0 },
+    ];
+    const P = (id) => params.find((p) => p.id === id).value;
+    const now = () => performance.now() / 1000;
+
+    let atlas = null, state = null, rowT = null, rowFid = -1;
+    const rowBuf = new Uint8Array(ROW_H * 4);
+    let haveMap = false;
+    const clones = Array.from({ length: MAXC }, (_, i) => ({ i, used: false }));
+    let held = null, hover = null, pulse = 0, sizeAtTwo = 300;
+    let lastFid = -1, lastFrame = 0, lastR = 0, needAll = false;
+
+    function ensure() {
+      if (atlas) return;
+      atlas = ctx.target(ATLAS_W, ATLAS_H, { format: 'rgba8' });
+      state = [0, 1].map(() => ctx.target(MAXC * 2, 1, { format: 'rgba16f', filter: 'nearest' }));
+      rowT = ctx.target(1, ROW_H, { format: 'rgba8' });
+    }
+    function refreshRow() {
+      if (rowFid === engine.frameId) return;
+      rowFid = engine.frameId;
+      ctx.draw(ctx.program(ROW_FS), { uDepth: engine.tex.depth }, rowT);
+    }
+
+        // ---- ground-depth profile per image row (one tiny readback per pinch-down), for perspective
+    function readMap() {
+      rowFid = -1; refreshRow();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, rowT.fbo);
+      gl.readPixels(0, 0, 1, ROW_H, gl.RGBA, gl.UNSIGNED_BYTE, rowBuf);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      haveMap = true;
+    }
+    // farthest depth in the row at y (top-left video space 0..1), linear
+    function mapAt(y) {
+      if (!haveMap) return 0.1;
+      const f = clamp((1 - clamp(y, 0, 1)) * ROW_H - 0.5, 0, ROW_H - 1.001);
+      const i = Math.floor(f), t = f - i;
+      return (rowBuf[i * 4] * (1 - t) + rowBuf[(i + 1) * 4] * t) / 255;
+    }
+
+    function targetScale(cl) {
+      const gd = mapAt(cl.dest.y + 0.25 * cl.R / H);
+      const sd = (gd + 0.03) / (cl.gSrc + 0.03);
+      const sy = Math.exp(0.5 * (cl.dest.y - cl.p0.y));
+      cl.gd = gd;
+      return clamp(Math.pow(clamp(sd, 0.25, 4), 0.65) * Math.pow(sy, 0.5) * cl.user, 0.28, 2.0);
+    }
+
+    function pickSlot() {
+      let s = clones.find((c) => !c.used);
+      if (!s) { s = clones.filter((c) => c !== held).sort((a, b) => a.born - b.born)[0]; }
+      return s;
+    }
+
+    function startClone(ev) {
+      ensure();
+      refreshRow();
+      const cl = pickSlot();
+      readMap();
+      Object.assign(cl, {
+        used: true, born: now(), p0: { x: ev.x, y: ev.y }, f0: engine.motion.frameIndex,
+        R: P('size') / 2, dest: { x: ev.x, y: ev.y }, destFrame: engine.motion.frameIndex,
+        scale: 1, user: 1, lift: 0, liftV: 0, appear: 1, poof: 0, poofDelay: 0, poofSpeed: 1,
+        flip: P('mirror') >= 0.5 ? -1 : 1, moved: false, held: true, init: 1, land: 0,
+        target: { x: ev.x, y: ev.y }, gd: 0, dying: false, sTarget: 1,
+      });
+      cl.gSrc = mapAt(ev.y + 0.25 * cl.R / H);
+      cl.gd = cl.gSrc;
+      held = cl; pulse = 1; needAll = true;
+    }
+
+    function release(ev) {
+      const cl = held; held = null;
+      if (!cl) return;
+      cl.held = false;
+      cl.land = 1;
+      if (!cl.moved) { cl.dying = true; cl.poofSpeed = 4; cl.land = 0; }   // a tap: no copy
+    }
+
+    function killAll() {
+      held = null;
+      let n = 0;
+      for (const cl of clones) if (cl.used && !cl.dying) { cl.held = false; cl.dying = true; cl.poofSpeed = 1; cl.poofDelay = n++ * 0.07; }
+    }
+
+    // ---- per-frame simulation of the CPU side
+    function simulate(dt) {
+      for (const cl of clones) {
+        if (!cl.used) continue;
+        if (cl.held) {
+          const k = 1 - Math.exp(-dt * 24);
+          cl.dest.x += (cl.target.x - cl.dest.x) * k;
+          cl.dest.y += (cl.target.y - cl.dest.y) * k;
+          cl.destFrame = engine.motion.frameIndex;
+          cl.liftV += (1 - cl.lift) * 320 * dt - cl.liftV * 18 * dt;
+          cl.lift += cl.liftV * dt;
+        } else {
+          cl.liftV += (0 - cl.lift) * 380 * dt - cl.liftV * 17 * dt;
+          cl.lift += cl.liftV * dt;
+          if (Math.abs(cl.lift) < 0.002 && Math.abs(cl.liftV) < 0.02) { cl.lift = 0; cl.liftV = 0; }
+        }
+        if (cl.held || Math.abs(cl.scale - cl.sTarget) > 1e-3) {
+          cl.sTarget = targetScale(cl);
+          cl.scale += (cl.sTarget - cl.scale) * (1 - Math.exp(-dt * (cl.held ? 14 : 10)));
+        }
+        if (cl.land > 0) cl.land = Math.max(0, cl.land - dt / 0.75);
+        if (cl.dying) {
+          if (cl.poofDelay > 0) cl.poofDelay -= dt;
+          else cl.poof += dt / POOF_S * cl.poofSpeed;
+          if (cl.poof >= 1) { cl.used = false; cl.dying = false; }
+        }
+      }
+    }
+
+    const inst = {
+      params,
+      setParam(id, v) { const p = params.find((x) => x.id === id); if (p) p.value = v; },
+      activate() {},
+      deactivate() { if (held) release(null); hover = null; },
+      onPointer(ev) {
+        if (ev.type === 'hover') hover = ev;
+        else if (ev.type === 'down') { hover = ev; startClone(ev); }
+        else if (ev.type === 'move') {
+          hover = ev;
+          if (held) {
+            held.target.x = ev.x; held.target.y = ev.y;
+            if (Math.hypot((ev.x - held.p0.x) * W, (ev.y - held.p0.y) * H) > 14) held.moved = true;
+          }
+        } else if (ev.type === 'up') {
+          if (held && !ev.cancelled) { held.target.x = ev.x; held.target.y = ev.y; }
+          release(ev);
+        }
+      },
+      onGesture(ev) {
+        const p = params[0];
+        if (ev.type === 'palm-hold') inst.reset();
+        else if (ev.type === 'wheel') {
+          if (held) held.user = clamp(held.user * Math.pow(1.1, -ev.delta), 0.4, 2.6);
+          else p.value = Math.round(clamp(p.value * Math.pow(1.12, -ev.delta), p.min, p.max));
+        } else if (ev.type === 'twohand-start') sizeAtTwo = p.value;
+        else if (ev.type === 'twohand-move') p.value = Math.round(clamp(sizeAtTwo * ev.scale, p.min, p.max));
+      },
+      isActiveLayer() { return clones.some((c) => c.used); },
+      get _debug() { return { state, atlas, clones, mapAt, rowBuf }; },
+      render(c) {
+        if (!clones.some((x) => x.used)) { c.copy(c.input, c.output); return; }
+        ensure();
+        refreshRow();
+        const cur = engine.motion.frameIndex;
+        if (cur < lastFrame - 3) {
+          // the clip looped: put the trackers back on their pickup points
+          for (const cl of clones) if (cl.used && !cl.init) cl.init = 2;
+        }
+        lastFrame = cur;
+        simulate(Math.min(c.dt, 0.05));
+
+        const newFrame = c.frameId !== lastFid;
+        lastFid = c.frameId;
+        const used = clones.filter((x) => x.used);
+        const anyInit = used.some((x) => x.init);
+        const Rsum = used.reduce((s, x) => s + x.R, 0);
+
+        const minv = new Float32Array(MAXC * 9);
+        const par = new Float32Array(MAXC * 4), init = new Float32Array(MAXC * 2);
+        const c0 = new Float32Array(MAXC * 4), c1 = new Float32Array(MAXC * 4), c2 = new Float32Array(MAXC * 4);
+        const mats = [];
+        for (const cl of clones) {
+          const m = cl.used ? engine.motion.matrix(cl.f0, cur) : engine.motion.matrix(cur, cur);
+          mats[cl.i] = m; minv.set(m, cl.i * 9);
+          if (!cl.used) continue;
+          par[cl.i * 4] = cl.R; par[cl.i * 4 + 1] = 1; par[cl.i * 4 + 2] = cl.init;
+          init[cl.i * 2] = cl.p0.x; init[cl.i * 2 + 1] = 1 - cl.p0.y;
+          const dn = engine.motion.mapPoint(cl.dest.x, cl.dest.y, cl.destFrame, cur);
+          const pn = engine.motion.mapPoint(cl.p0.x, cl.p0.y, cl.f0, cur);
+          cl.destNow = dn;
+          const pk = cl.i * 4;
+          c0[pk] = dn[0]; c0[pk + 1] = 1 - dn[1]; c0[pk + 2] = cl.scale; c0[pk + 3] = cl.appear;
+          c1[pk] = cl.flip; c1[pk + 1] = (cl.gd + 0.03) / (cl.gSrc + 0.03); c1[pk + 2] = Math.max(cl.lift, 0); c1[pk + 3] = clamp(cl.poof, 0, 1);
+          c2[pk] = pn[0]; c2[pk + 1] = 1 - pn[1]; c2[pk + 2] = cl.R; c2[pk + 3] = Math.max(0, cl.land || 0);
+        }
+
+        if (newFrame || anyInit || needAll || Rsum !== lastR) {
+          c.draw(c.program(UPDATE_FS), {
+            uPrev: state[0].tex, uMinv: minv, uPar: par, uInit: init,
+            uFrame: engine.tex.frame, uDepth: engine.tex.depth, uPlate: engine.tex.plate, uRow: rowT.tex,
+          }, state[1]);
+          state.reverse();
+          const pp = c.program(PATCH_FS);
+          for (const cl of used) {
+            const tx = (cl.i % 4) * TS, ty = Math.floor(cl.i / 4) * TS;
+            c.draw(pp, {
+              uState: state[0].tex, uMi: mats[cl.i], uIdx: cl.i, uR: cl.R, uTile: [tx, ty],
+              uFrame: engine.tex.frame, uDepth: engine.tex.depth, uPlate: engine.tex.plate, uRow: rowT.tex,
+            }, atlas, { scissor: [tx, ty, TS, TS] });
+            cl.init = 0;
+          }
+          needAll = false; lastR = Rsum;
+        }
+
+        const order = used.slice().sort((a, b) => a.destNow[1] - b.destNow[1]);   // far (top of frame) first
+        const ord = new Float32Array(MAXC);
+        order.forEach((cl, k) => { ord[k] = cl.i; });
+        c.draw(c.program(COMPOSITE_FS), {
+          uInput: c.input, uAtlas: atlas.tex, uState: state[0].tex, uDepth: engine.tex.depth,
+          uMinv: minv, uC0: c0, uC1: c1, uC2: c2, uOrd: ord, uN: order.length, uTime: c.time,
+        });
+      },
+      overlay(c) {
+        const p = engine.input.primary;
+        if (!p || !p.present) return;
+        ensure();
+        refreshRow();
+        pulse = Math.max(0, pulse - c.dt * 2.5);
+        const cl = held;
+        const uni = {
+          uFrame: engine.tex.frame, uDepth: engine.tex.depth, uPlate: engine.tex.plate, uRow: rowT.tex,
+          uTime: c.time, uAlpha: 0.95, uPulse: pulse > 0 ? 1 - pulse : 0, uMirror: P('mirror') >= 0.5 ? 1 : 0,
+        };
+        if (cl && cl.held) {
+          const dn = cl.destNow || [cl.dest.x, cl.dest.y];
+          const pn = engine.motion.mapPoint(cl.p0.x, cl.p0.y, cl.f0, engine.motion.frameIndex);
+          Object.assign(uni, { uHeld: 1, uCur: [dn[0], 1 - dn[1]], uSrc: [pn[0], 1 - pn[1]], uR: cl.R, uScale: cl.scale });
+        } else {
+          let over = false;
+          for (const o of clones) if (o.used && o.destNow && Math.hypot((o.destNow[0] - p.x) * W, (o.destNow[1] - p.y) * H) < 0.4 * o.R * o.scale) over = true;
+          Object.assign(uni, { uSil: over ? 0.12 : 1, uHeld: 0, uCur: [p.x, 1 - p.y], uSrc: [p.x, 1 - p.y], uR: P('size') / 2, uScale: 1 });
+        }
+        c.draw(c.program(OVERLAY_FS), uni, c.output, { blend: 'alpha' });
+      },
+      reset() { killAll(); },
+      onClip() { for (const cl of clones) { cl.used = false; cl.dying = false; } held = null; haveMap = false; },
+      dispose() {},
+    };
+    return inst;
+  },
+};

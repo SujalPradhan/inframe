@@ -158,8 +158,6 @@ void main() {
   base *= 1.0 - dk * 0.45 * smoothstep(0.25, 1.1, length(vq));
   // ---- lights
   vec4 ir = texture(uIrr, vUv);
-  vec3 albedo = pow(max(col, 0.0), vec3(0.85)) * 1.15 + 0.015;
-  vec3 lit = albedo * ir.rgb * uBright;
   float s; vec3 n = normalAt(vUv, s);
   vec3 P = vec3(vUv.x * uAspect, vUv.y, s * uK);
   vec3 spec = vec3(0.0);
@@ -176,16 +174,14 @@ void main() {
     spec += uLC[i] * sp * atten;
   }
   spec *= gloss * 0.55 * ir.a * uBright * uBump;
-  // additive light is tone-mapped (filmic exponential shoulder) so stacked lamps / glow never wash out,
-  // and it is gated by the surface's own brightness a little so deep blacks stay deep
-  vec3 haloC = texture(uHalo, vUv).rgb * (0.45 + 0.55 * smoothstep(0.0, 0.22, L0 + luma(ir.rgb) * 0.25));
-  vec3 add = lit + spec + haloC;
-  vec3 tm = 1.0 - exp(-add * 1.7);
-  vec3 c = base * (1.0 - 0.5 * clamp(luma(ir.rgb), 0.0, 1.0)) * (1.0 - 0.35 * tm) + tm * 0.97;
-  // keep the blacks: a gentle contrast curve around the shadows
-  c = c * mix(1.0, smoothstep(0.0, 0.14, max(max(c.r, c.g), c.b)) * 0.25 + 0.75, dk * 0.8);
-  float m = max(max(c.r, c.g), c.b);
-  c = mix(c, vec3(m), smoothstep(0.85, 1.6, m) * 0.35);
+  // light multiplies the surface colour in linear space with a hue-preserving shoulder; halo is gated by surface brightness
+  vec3 linC = pow(max(col, 0.0), vec3(2.2));
+  vec3 sumL = pow(max(base, 0.0), vec3(2.2)) + linC * ir.rgb * uBright * 2.6 + spec * spec * 0.6;
+  float mL = max(max(sumL.r, sumL.g), sumL.b);
+  sumL *= (1.0 + mL * 0.18) / (1.0 + mL * 0.55);
+  vec3 c = pow(sumL, vec3(1.0 / 2.2));
+  vec3 haloC = texture(uHalo, vUv).rgb * (0.12 + 0.88 * smoothstep(0.02, 0.3, L0 + luma(ir.rgb) * 0.15));
+  c += haloC * (1.0 - 0.6 * clamp(luma(c), 0.0, 1.0));
   // fade in/out as a whole
   vec3 outc = mix(col, c, smoothstep(0.0, 1.0, uFade));
   outColor = vec4(outc, 1.0);

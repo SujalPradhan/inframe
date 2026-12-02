@@ -496,7 +496,7 @@ export async function createEngine(canvas, opts = {}) {
     },
     clientToVideo, canvasToVideo, videoToCanvas,
     get videoRect() { // CSS px rect of the video inside the canvas element
-      const r = cssRect, bw = canvas.width, bh = canvas.height;
+      const r = canvas.getBoundingClientRect(), bw = canvas.width, bh = canvas.height;
       const top = bh - (rect.y + rect.h);
       return { left: r.left + rect.x / bw * r.width, top: r.top + top / bh * r.height, width: rect.w / bw * r.width, height: rect.h / bh * r.height };
     },

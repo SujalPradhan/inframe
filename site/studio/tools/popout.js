@@ -15,8 +15,8 @@ import { drawBrushCursor } from '../engine/brush.js';
 const LW = 320, LH = 180;          // selection grid
 const RW = 960, RH = 540;          // refined subject mask (full-res, guided by the frame)
 const FW = 256, FH = 144;          // fill statistics (pull-push)
-const STEPS = [64, 32, 16, 8, 4, 2, 1, 16, 8, 4, 2, 1, 1];
-const STEPS_LOW = [64, 16, 4, 1, 16, 4, 1];   // engine.quality === 'low': fewer flood-fill passes
+const STEPS = [64, 32, 16, 8, 4, 2, 1, 32, 16, 8, 4, 2, 1, 8, 4, 2, 1, 1];
+const STEPS_LOW = [64, 16, 4, 1, 32, 8, 2, 1, 4, 1];   // engine.quality === 'low': fewer flood-fill passes
 
 // seed: (u, v, depth, -) in GL uv. mode 0 = set from a point, 1 = track the selection's centroid
 const SEED_FS = `
@@ -26,6 +26,7 @@ uniform int uMode;
 uniform vec2 uPoint;
 uniform float uMaxLod;
 uniform vec2 uGridTexel;
+uniform mat3 uMot;     // camera motion since the last run: old GL uv -> current GL uv
 float depthAt(vec2 p) {
   vec2 t = vec2(3.0 / 960.0, 3.0 / 540.0);
   return (textureLod(uDepth, p, 0.0).r * 2.0 + textureLod(uDepth, p + vec2(t.x, 0.0), 0.0).r + textureLod(uDepth, p - vec2(t.x, 0.0), 0.0).r +
@@ -38,11 +39,13 @@ void main() {
   if (st.a < 2e-4) { outColor = prev; return; }
   vec2 c = st.xy / st.a;
   vec2 xy = prev.xy;
+  bool found = true;
   if (textureLod(uMask, xy, 0.0).r > 0.6) {
     // still on the subject: drift gently toward its middle, only through the subject
     vec2 n = mix(xy, c, 0.08);
     if (textureLod(uMask, n, 0.0).r > 0.6) xy = n;
   } else {
+    found = false;
     // the subject moved off the seed: look along the line to the centroid, then around
     bool found = false;
     for (int i = 0; i <= 8; i++) {
@@ -57,10 +60,13 @@ void main() {
       }
     }
   }
+  // the search ran in last run's frame: follow the camera into this one
+  xy = clamp(xform(uMot, xy), vec2(0.0), vec2(1.0));
   // follow the subject's depth slowly, ignoring samples that are clearly off the subject
   float dn = depthAt(xy);
   float z = mix(prev.z, dn, 0.12 * (1.0 - smoothstep(0.04, 0.09, abs(dn - prev.z))));
-  outColor = vec4(xy, z, prev.w);
+  // w = 1: lost the subject this run (the flood then keeps last run's selection instead of collapsing)
+  outColor = vec4(xy, z, found ? 0.0 : 1.0);
 }`;
 
 // selection prep at 192x108: r = allowed, g = in band, b = depth.
@@ -99,17 +105,20 @@ void main() {
 // subjects; the refine pass grows the result back inside the un-eroded region. a = un-eroded allowed
 const ERODE_FS = `
 uniform sampler2D uPrep, uPrevMask;
+uniform mat3 uMotInv;    // current GL uv -> last run's GL uv
 uniform vec2 uTexel;
 uniform float uLimit;    // 1 while tracking: only grow near last frame's selection (no sudden annexing)
 uniform float uReach;    // how far (grid texels) the subject may have moved since the last run
 void main() {
   vec4 p = texture(uPrep, vUv);
-  float e = p.r, near = texture(uPrevMask, vUv).r;
+  vec3 h = uMotInv * vec3(vUv, 1.0);
+  vec2 pv = h.xy / h.z;
+  float e = p.r, near = textureLod(uPrevMask, pv, 0.0).r;
   for (int i = 0; i < 8; i++) {
     float a = float(i) * 0.785398;
     vec2 d = vec2(cos(a), sin(a)) * uTexel;
     e = min(e, texture(uPrep, vUv + d * 1.8).r);
-    near = max(near, max(texture(uPrevMask, vUv + d * uReach * 0.5).r, texture(uPrevMask, vUv + d * uReach).r));
+    near = max(near, max(textureLod(uPrevMask, pv + d * uReach * 0.5, 0.0).r, textureLod(uPrevMask, pv + d * uReach, 0.0).r));
   }
   e *= mix(1.0, smoothstep(0.2, 0.5, near), uLimit);
   outColor = vec4(e, p.g, p.b, p.r);
@@ -121,19 +130,29 @@ uniform sampler2D uPrev, uAllowed, uSeed;
 uniform float uStep;
 uniform vec2 uTexel;
 uniform int uInit;
-uniform float uKeep;
-float allowed(vec2 p) { return texture(uAllowed, p).r * inside01(p); }
+uniform mat3 uMotInv;
+// every lookup uses an explicit LOD: uPrev is a mipmapped ping-pong target whose mips are stale, and
+// implicit derivatives inside this divergent loop are undefined on real GPUs (they would read an old
+// selection's mip = ghost fragments that never die)
+float allowed(vec2 p) { return textureLod(uAllowed, p, 0.0).r * inside01(p); }
 void main() {
   vec4 s = texelFetch(uSeed, ivec2(0), 0);
   vec2 dd = (vUv - s.xy) / uTexel;
-  float disk = (1.0 - smoothstep(1.5, 2.5, length(dd))) * smoothstep(0.3, 0.6, texture(uAllowed, vUv).g);
+  float disk = (1.0 - smoothstep(1.5, 2.5, length(dd))) * smoothstep(0.3, 0.6, textureLod(uAllowed, vUv, 0.0).g);
   float a = allowed(vUv);
-  if (uInit == 1) { outColor = vec4(max(disk, texture(uPrev, vUv).r * uKeep * smoothstep(0.2, 0.6, a)), 0.0, 0.0, 1.0); return; }
-  float best = texture(uPrev, vUv).r;
+  // start from the seed only: whatever is not connected to it this frame is dropped at once. If the seed
+  // lost the subject this run, keep last run's selection (camera-compensated) so it does not blink out
+  if (uInit == 1) {
+    float keep = 0.0;
+    if (s.w > 0.5) keep = textureLod(uPrev, xform(uMotInv, vUv), 0.0).r * smoothstep(0.2, 0.6, a);
+    outColor = vec4(max(disk, keep), 0.0, 0.0, 1.0);
+    return;
+  }
+  float best = textureLod(uPrev, vUv, 0.0).r;
   for (int i = 0; i < 8; i++) {
     float ang = float(i) * 0.785398;
     vec2 o = vec2(cos(ang), sin(ang)) * uStep * uTexel;
-    float n = texture(uPrev, vUv + o).r * inside01(vUv + o);
+    float n = textureLod(uPrev, vUv + o, 0.0).r * inside01(vUv + o);
     if (n <= best) continue;
     float los = 1.0;
     if (uStep > 1.5) los = min(allowed(vUv + o * 0.5), los);
@@ -166,10 +185,10 @@ uniform float uBandFar;
 uniform vec2 uTexel;     // selection grid texel
 void main() {
   vec4 s = texelFetch(uSeed, ivec2(0), 0);
-  float lo = texture(uMask, vUv).r;
+  float lo = textureLod(uMask, vUv, 0.0).r;
   for (int i = 0; i < 8; i++) {
     float a = float(i) * 0.785398;
-    lo = max(lo, texture(uMask, vUv + vec2(cos(a), sin(a)) * uTexel * 2.0).r);
+    lo = max(lo, textureLod(uMask, vUv + vec2(cos(a), sin(a)) * uTexel * 2.0, 0.0).r);
   }
   lo *= smoothstep(0.3, 0.6, texture(uPrepE, vUv).a);
   float d = texture(uDepth, vUv).r;
@@ -210,7 +229,7 @@ void main() {
 // shared GLSL: the subject's soft mask
 const SUBJECT_GLSL = `
 uniform sampler2D uSubj;
-float subjMask(vec2 p) { return texture(uSubj, p).r * inside01(p); }
+float subjMask(vec2 p) { return textureLod(uSubj, p, 0.0).r * inside01(p); }
 `;
 
 const COMPOSITE_FS = `
@@ -303,11 +322,16 @@ void main() {
   vec2 A = s.xy;                                // picture uv of the anchor
   vec2 pq = toPic(q - uOff);
   vec2 sp = A + (pq - A) / uScale;
-  // cast shadow (down-right, softer and farther as it lifts)
-  vec2 sh = vec2(0.03, -0.045) * uLift;
+  // cast shadow (down-right, softer and farther as it lifts): a wide, light blur so it reads as a shadow,
+  // not as a dark copy of the legs
+  vec2 sh = vec2(0.018, -0.028) * uLift;
   vec2 spS = A + (toPic(q - uOff - sh) - A) / uScale;
-  float shadow = smoothstep(0.05, 0.6, textureLod(uSubj, spS, 1.5 + 2.2 * uLift).r) * inside01(spS);
-  col *= 1.0 - 0.62 * shadow * smoothstep(0.0, 0.25, uLift) * small;
+  float lod = 3.2 + 1.6 * clamp(uLift, 0.0, 1.0);
+  vec2 bt = vec2(0.012 / uAspect, 0.012) * (0.6 + uLift);
+  float shadow = (textureLod(uSubj, spS, lod).r * 2.0 + textureLod(uSubj, spS + vec2(bt.x, 0.0), lod).r + textureLod(uSubj, spS - vec2(bt.x, 0.0), lod).r
+                + textureLod(uSubj, spS + vec2(0.0, bt.y), lod).r + textureLod(uSubj, spS - vec2(0.0, bt.y), lod).r) / 6.0;
+  shadow = smoothstep(0.02, 0.5, shadow) * inside01(spS);
+  col *= 1.0 - 0.38 * shadow * smoothstep(0.0, 0.25, uLift) * small;
 
   float m = subjMask(sp) * smoothstep(0.0, 0.25, uFrameA + uLift) * small;
   if (m > 0.001) {
@@ -394,7 +418,7 @@ export default {
       { id: 'pull', label: 'Pull', min: 10, max: 100, step: 1, value: 60 },
       { id: 'band', label: 'Selection', min: 2, max: 30, step: 1, value: 11 },
       { id: 'tilt', label: 'Frame tilt', min: 0, max: 100, step: 1, value: 50 },
-      { id: 'hold', label: 'Hold on release', min: 0, max: 2, step: 0.05, value: 0.5 },
+      { id: 'hold', label: 'Hold on release (s, max = stay)', min: 0, max: 3, step: 0.1, value: 1 },
     ];
     const P = (id) => params.find((p) => p.id === id).value;
     const now = () => performance.now() / 1000;
@@ -422,32 +446,40 @@ export default {
     let hover = null;
     const sp = { lift: 0, vl: 0, a: 0, va: 0, ox: 0, oy: 0, vox: 0, voy: 0, sc: 1, vsc: 0 };
     const tg = { lift: 0, a: 0, ox: 0, oy: 0, sc: 1 };
-    let extraScale = 1, scaleAtTwohand = 1, releasedAt = -1e9, pulse = 0, wheelPull = 0, holdUntil = 0, holdTg = null;
+    let extraScale = 1, scaleAtTwohand = 1, releasedAt = -1e9, pulse = 0, wheelPull = 0, holdLeft = 0, holdTg = null;
     let Hm = new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]), Hinv = Hm;
     let lastSelFrame = -1, lastPt = null;
 
     const bandFar = () => P('band') / 100;
 
+    const I3 = new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);
+    let lastMotionFrame = -1;
     function selection(c, mode, point) {
       ensure();
+      // camera motion since the last run (clips with a moving camera), so the seed and the "stay near the
+      // last selection" limit follow the picture
+      const mf = engine.motion.frameIndex;
+      const useMot = mode === 1 && engine.motion.available && lastMotionFrame >= 0 && mf >= lastMotionFrame && mf - lastMotionFrame < 30;
+      const mot = useMot ? engine.motion.matrix(lastMotionFrame, mf) : I3;
+      const motInv = useMot ? engine.motion.matrix(mf, lastMotionFrame) : I3;
+      lastMotionFrame = mf;
       // 1) seed
       c.draw(c.program(SEED_FS), {
         uPrevSeed: T.seed[0].tex, uStats: T.stats.tex, uMask: T.mask.tex, uMode: mode, uPoint: point || [0.5, 0.5],
-        uMaxLod: Math.floor(Math.log2(Math.max(LW, LH))), uGridTexel: [1 / LW, 1 / LH],
+        uMaxLod: Math.floor(Math.log2(Math.max(LW, LH))), uGridTexel: [1 / LW, 1 / LH], uMot: mot,
       }, T.seed[1]);
       T.seed.reverse();
       // 2) allowed region (lastSelFrame: video frames since the previous run widen the tracking reach)
       c.draw(c.program(PREP_FS), { uSeed: T.seed[0].tex, uBandFar: bandFar(), uBandNear: 0.3 }, T.prep);
-      c.draw(c.program(ERODE_FS), { uPrep: T.prep.tex, uPrevMask: T.mask.tex, uLimit: mode === 1 ? 1 : 0, uReach: clamp(3 + 2.5 * Math.max(0, engine.frameId - lastSelFrame), 3, 12), uTexel: [1 / LW, 1 / LH] }, T.prepE);
+      c.draw(c.program(ERODE_FS), { uPrep: T.prep.tex, uPrevMask: T.mask.tex, uMotInv: motInv, uLimit: mode === 1 ? 1 : 0, uReach: clamp(3 + 2.5 * Math.max(0, engine.frameId - lastSelFrame), 3, 12), uTexel: [1 / LW, 1 / LH] }, T.prepE);
       // 3) flood fill from the seed
       const prog = c.program(FLOOD_FS);
-      // init from the seed disk plus last frame's selection (decaying, so pieces that lost their
-      // connection to the seed fade out within a few frames while connected ones converge over time)
+      // init from the seed disk only, so the result is exactly one connected component
       let a = T.mask, b = T.flood[0] === T.mask ? T.flood[1] : T.flood[0];
-      c.draw(prog, { uPrev: a.tex, uAllowed: T.prepE.tex, uSeed: T.seed[0].tex, uStep: 1, uTexel: [1 / LW, 1 / LH], uInit: 1, uKeep: 0.8 }, b);
+      c.draw(prog, { uPrev: a.tex, uAllowed: T.prepE.tex, uSeed: T.seed[0].tex, uStep: 1, uTexel: [1 / LW, 1 / LH], uInit: 1, uMotInv: motInv }, b);
       [a, b] = [b, a];
       for (const st of (engine.quality === 'low' ? STEPS_LOW : STEPS)) {
-        c.draw(prog, { uPrev: a.tex, uAllowed: T.prepE.tex, uSeed: T.seed[0].tex, uStep: st, uTexel: [1 / LW, 1 / LH], uInit: 0 }, b);
+        c.draw(prog, { uPrev: a.tex, uAllowed: T.prepE.tex, uSeed: T.seed[0].tex, uStep: st, uTexel: [1 / LW, 1 / LH], uInit: 0, uMotInv: I3 }, b);
         [a, b] = [b, a];
       }
       T.mask = a;
@@ -512,21 +544,26 @@ export default {
           tg.oy = -(h.y - grab.y0) * 0.9;
         }
         tg.sc = (1 + 0.8 * tg.lift) * extraScale;
-      } else if (holdTg && t < holdUntil) {
-        // sticky: stay popped for a beat after letting go, then spring back
+      } else if (holdTg && holdLeft > 0) {
+        // sticky: stay popped after letting go (for 'hold' seconds of rendered time, or until the next grab /
+        // palm when the slider is at its max), then spring back
         Object.assign(tg, holdTg);
       } else {
-        holdTg = null;
+        holdTg = null; extraScale = 1;
         tg.lift = 0; tg.ox = 0; tg.oy = 0; tg.sc = 1;
         // the frame folds away just after the subject lands
         tg.a = t - releasedAt < 0.35 || sp.lift > 0.12 ? 1 : 0;
       }
     }
 
-    function release() {
+    function release(cancelled) {
       if (!grab) return;
-      holdTg = P('hold') > 0.01 && tg.lift > 0.3 ? { lift: tg.lift, a: 1, ox: tg.ox, oy: tg.oy, sc: tg.sc } : null;
-      grab = null; releasedAt = now(); holdUntil = releasedAt + P('hold'); extraScale = 1;
+      const hold = P('hold');
+      // hold whatever is popped right now (the spring state, so a quick click-and-release still sticks)
+      const lift = Math.max(tg.lift, sp.lift);
+      holdTg = !cancelled && hold > 0.01 && lift > 0.12 ? { lift: Math.max(lift, 0.3), a: 1, ox: tg.ox, oy: tg.oy, sc: tg.sc } : null;
+      holdLeft = hold >= 2.95 ? Infinity : hold;
+      grab = null; releasedAt = now(); extraScale = holdTg ? extraScale : 1;
     }
 
     const live = () => grab || Math.abs(sp.lift) > 0.004 || Math.abs(sp.vl) > 0.01 || sp.a > 0.004 || Math.abs(sp.va) > 0.01;
@@ -535,7 +572,7 @@ export default {
       params,
       setParam(id, v) { const p = params.find((x) => x.id === id); if (p) p.value = v; },
       activate() { ensure(); },
-      deactivate() { release(); holdTg = null; hover = null; },
+      deactivate() { release(true); holdTg = null; hover = null; },
       onPointer(ev) {
         hover = ev;
         if (ev.type === 'down') {
@@ -546,7 +583,7 @@ export default {
           pendingSeed = keep ? null : [clamp(u, 0, 1), clamp(v, 0, 1)];
           grab = { source: ev.source, x0: ev.x, y0: ev.y, z0: ev.z };
           wheelPull = 0; pulse = 1;
-        } else if (ev.type === 'up') release();
+        } else if (ev.type === 'up') release(!!ev.cancelled);
       },
       onGesture(ev) {
         if (ev.type === 'palm-hold') inst.reset();
@@ -559,6 +596,7 @@ export default {
       isActiveLayer() { return !!T && live(); },
       render(c) {
         const t = now();
+        if (!grab && holdLeft > 0) holdLeft -= Math.min(c.dt, 0.1);
         targets(t);
         spring(c.dt);
         updateFrame(c.dt);
@@ -590,7 +628,7 @@ export default {
           drawBrushCursor(c, p, r, { color: [1.0, 0.8, 0.95], fill: grab ? 1 : 0, alpha: grab ? 0.9 : 0.5, pulse: pulse > 0 ? 1 - pulse : 0 });
         }
       },
-      reset() { release(); holdTg = null; },
+      reset() { release(true); holdTg = null; holdLeft = 0; },
       dispose() {},
     };
     return inst;

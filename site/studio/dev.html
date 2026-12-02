@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Inframe engine harness</title>
+<link rel="icon" href="data:,">
+<style>
+  html, body { margin: 0; height: 100%; background: #0b0c10; color: #ddd; font: 13px/1.4 system-ui, sans-serif; }
+  body { display: flex; flex-direction: column; }
+  header { display: flex; gap: 8px; align-items: center; padding: 8px 12px; flex-wrap: wrap; }
+  header button, header select { background: #1b1d24; color: #ddd; border: 1px solid #333; border-radius: 6px; padding: 4px 10px; cursor: pointer; }
+  header button.on { background: #3b3fd0; border-color: #5b5ff0; color: #fff; }
+  #stats { margin-left: auto; font-variant-numeric: tabular-nums; opacity: .8; }
+  #wrap { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; padding: 0 12px 12px; }
+  #view { width: 100%; height: 100%; display: block; touch-action: none; cursor: crosshair; background: #000; }
+  #cam { position: fixed; right: 12px; bottom: 12px; width: 160px; transform: scaleX(-1); border-radius: 6px; opacity: .7; display: none; }
+</style>
+</head>
+<body>
+<header>
+  <select id="clip"></select>
+  <span id="toolbar"></span>
+  <button id="play">Pause</button>
+  <button id="reset">Reset all</button>
+  <button id="snap">Snapshot</button>
+  <label><input type="checkbox" id="cover"> cover</label>
+  <span id="stats">…</span>
+</header>
+<div id="wrap"><canvas id="view"></canvas></div>
+<video id="cam" muted playsinline></video>
+<script type="module">
+import { createEngine } from './engine/engine.js';
+import tools from './tools/index.js';
+
+const q = new URLSearchParams(location.search);
+const mouseOnly = q.has('mouse');
+const $ = (s) => document.querySelector(s);
+const engine = await createEngine($('#view'), { historyFrames: 48, historyWidth: 480 });
+window.engine = engine;
+
+const clips = (await (await fetch('../clips/clips.json')).json()).map((c) => ({
+  ...c, src: new URL('../' + c.src, location.href).href,
+  poster: c.poster && new URL('../' + c.poster, location.href).href,
+  plate: c.plate && new URL('../' + c.plate, location.href).href,
+  plates: c.plates && new URL('../' + c.plates, location.href).href,
+}));
+for (const c of clips) $('#clip').append(new Option(c.title, c.id));
+$('#clip').onchange = () => engine.loadClip(clips.find((c) => c.id === $('#clip').value));
+
+for (const m of tools) {
+  engine.addTool(m);
+  const b = document.createElement('button');
+  b.textContent = m.name; b.dataset.id = m.id;
+  b.onclick = () => engine.setActiveTool(m.id);
+  $('#toolbar').append(b);
+}
+engine.on('tool', ({ id }) => document.querySelectorAll('#toolbar button').forEach((b) => b.classList.toggle('on', b.dataset.id === id)));
+engine.setActiveTool(q.get('tool') || tools[0].id);
+
+const first = clips.find((c) => c.id === q.get('clip')) || clips[0];
+$('#clip').value = first.id;
+await engine.loadClip(first);
+if (q.has('paused')) engine.pause();
+
+$('#play').onclick = () => { engine.paused ? engine.play() : engine.pause(); $('#play').textContent = engine.paused ? 'Play' : 'Pause'; };
+$('#reset').onclick = () => engine.resetAll();
+$('#snap').onclick = async () => { const b = await engine.snapshot(); window.open(URL.createObjectURL(b)); };
+$('#cover').onchange = (e) => engine.setFit(e.target.checked ? 'cover' : 'contain');
+addEventListener('keydown', (e) => {
+  if (e.key >= '1' && e.key <= '9') { const m = tools[+e.key - 1]; if (m) engine.setActiveTool(m.id); }
+  if (e.key === 'z') engine.resetTool();
+  if (e.key === ' ') { e.preventDefault(); $('#play').click(); }
+});
+
+let camState = mouseOnly ? 'mouse (?mouse=1)' : 'starting camera…';
+if (!mouseOnly) {
+  engine.input.start({ onProgress: (p, msg) => { camState = `${Math.round(p * 100)}% ${msg}`; } })
+    .then(() => { camState = 'hands ' + engine.input.delegate; const v = $('#cam'); v.srcObject = engine.input.cameraVideo.srcObject; v.play(); v.style.display = 'block'; })
+    .catch((e) => { camState = 'mouse (camera ' + engine.input.status + ')'; console.info('camera unavailable', e?.name || e); });
+}
+setInterval(() => {
+  const hs = engine.input.hands.filter((h) => h.present && h.source === 'hand').map((h) => `${h.id}${h.pinch ? '●' : '○'}${h.palmOpen ? '✋' : ''}${h.fist ? '✊' : ''} z${h.z.toFixed(2)}`).join(' ');
+  $('#stats').textContent = `${engine.stats.fps.toFixed(0)} fps · ${engine.stats.frameMs.toFixed(1)} ms cpu · plate ${engine.plateMode} · ${camState}${engine.input.detectHz ? ' @' + engine.input.detectHz.toFixed(0) + 'Hz' : ''} ${hs}`;
+}, 250);
+window.harnessReady = true;
+</script>
+</body>
+</html>

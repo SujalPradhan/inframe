@@ -19,13 +19,25 @@ float slabEdge(float c, float h, float d) { float x = (abs(d - c) - h) / (FW * 2
 void main() {
   vec3 col = texture(uInput, vUv).rgb;
   vec2 px = 1.0 / vec2(960.0, 540.0);
-  // smoothed depth (video depth is blocky; contours need to be calm)
-  float d = texture(uDepth, vUv).r * 0.2;
-  for (int i = 0; i < 8; i++) {
-    float a = float(i) * 0.785398;
-    d += texture(uDepth, vUv + vec2(cos(a), sin(a)) * px * 2.6).r * 0.1;
+  // edge-aware smoothed depth: bilateral over two rings. d = light smoothing (drives the slab),
+  // dC = heavy smoothing (drives the contour lines), rough = high-frequency depth noise around the pixel
+  float d0 = texture(uDepth, vUv).r;
+  float d = d0, ws = 1.0, dC = d0, wc = 1.0, rough = 0.0;
+  for (int i = 0; i < 12; i++) {
+    float a = float(i) * 0.5235988 + 0.2;
+    vec2 dir = vec2(cos(a), sin(a));
+    float x1 = texture(uDepth, vUv + dir * px * 3.2).r;
+    float x2 = texture(uDepth, vUv + dir * px * 9.0).r;
+    float x3 = texture(uDepth, vUv + dir * px * 17.0).r;
+    float w1 = exp(-pow((x1 - d0) / 0.07, 2.0));
+    float w2 = exp(-pow((x2 - d0) / 0.09, 2.0));
+    float w3 = exp(-pow((x3 - d0) / 0.09, 2.0)) * 0.8;
+    d += x1 * w1; ws += w1;
+    dC += x1 * w1 + x2 * w2 + x3 * w3; wc += w1 + w2 + w3;
+    rough += abs(x1 - x2) + abs(x2 - x3) * 0.6;
   }
-
+  d /= ws; dC /= wc; rough /= 12.0;
+  float calm = 1.0 - smoothstep(0.022, 0.07, rough);   // noisy / high-frequency depth: no contours there
   FW = min(fwidth(d), 0.05);
   float inside = 0.0, edge = 0.0;
   inside = slabIn(uLive.x, uLive.y, d) * uLive.z;
@@ -49,13 +61,13 @@ void main() {
   float l = luma(col);
   vec3 cyan = vec3(0.30, 0.86, 1.0);
   vec3 xr = vec3(l) * vec3(0.30, 0.42, 0.50) + cyan * 0.025;
-  float x = d * 24.0 - uTime * 0.35;
+  float x = dC * 18.0 - uTime * 0.3;                       // fewer, calmer contour lines
   float fw = max(fwidth(x), 1e-3);
   float fl = abs(fract(x - 0.5) - 0.5);
-  float line = smoothstep(fw * 1.3, 0.0, fl) * (1.0 - smoothstep(0.35, 0.9, fw));
-  float x5 = d * 24.0 / 5.0 - uTime * 0.07;
+  float line = smoothstep(fw * 1.3, 0.0, fl) * (1.0 - smoothstep(0.25, 0.7, fw)) * calm;
+  float x5 = dC * 18.0 / 5.0 - uTime * 0.06;
   float fw5 = max(fwidth(x5), 1e-3);
-  float major = smoothstep(fw5 * 1.5, 0.0, abs(fract(x5 - 0.5) - 0.5)) * (1.0 - smoothstep(0.1, 0.25, fw5));
+  float major = smoothstep(fw5 * 1.5, 0.0, abs(fract(x5 - 0.5) - 0.5)) * (1.0 - smoothstep(0.1, 0.25, fw5)) * calm;
   float sweepD = fract(uTime * 0.16);                       // scanning sweep: near -> far
   sweepD = 1.0 - sweepD;
   float sw = exp(-pow((d - sweepD) / 0.035, 2.0));

@@ -87,7 +87,10 @@ void main() {
   float S = uZoom * (1.0 + uDolly * (zHit - uPivot));
   vec2 pp = (p - 0.5) * a;
   float ratio = 1.0 + dot(pp * uZoom * uDolly - uOff, g) / S;
-  float hole = smoothstep(1.35, 2.4, ratio);
+  // edge-stretch detector: a steep depth cliff under the hit that the camera shift is opening up also counts,
+  // even when the analytic ratio is only mildly > 1 (the thin smeared fringes next to people)
+  float cliff = max(abs(D(p + vec2(e.x, 0.0)) - D(p - vec2(e.x, 0.0))), abs(D(p + vec2(0.0, e.y)) - D(p - vec2(0.0, e.y))));
+  float hole = max(smoothstep(1.18, 1.9, ratio), smoothstep(0.035, 0.09, cliff) * smoothstep(1.02, 1.3, ratio));
   if (hole > 0.001) {
     // background depth (near things eroded), fixed-point solve for where the far surface lands
     float zb = textureLod(uPrep, vUv, 2.0).g;
@@ -99,6 +102,20 @@ void main() {
     vec3 fill = mix(texture(uInput, pb).rgb, texture(uPlate, pb).rgb, occ);
     col = mix(col, fill, hole);
   }
+
+  // depth of field + atmospheric haze sell the 3D: things away from the pivot soften a touch, the far gets a faint veil
+  float dofK = uEngage * smoothstep(0.12, 0.55, abs(zHit - uPivot)) * clamp(length(uOff) * 22.0 + abs(uDolly) * 2.0, 0.0, 1.0);
+  if (dofK > 0.01) {
+    vec2 rr = vec2(1.0 / uAspect, 1.0) * (0.0016 + 0.0034 * dofK);
+    vec3 b = vec3(0.0);
+    for (int i = 0; i < 6; i++) {
+      float a = float(i) * 1.0471976 + 0.5;
+      b += texture(uInput, clamp(p + vec2(cos(a), sin(a)) * rr, 0.0, 1.0)).rgb;
+    }
+    col = mix(col, b / 6.0, dofK * 0.8 * (1.0 - hole));
+  }
+  float farK = uEngage * smoothstep(uPivot, 0.0, zHit) * clamp(length(uOff) * 22.0, 0.0, 1.0);
+  col = mix(col, col * 0.92 + vec3(0.07, 0.08, 0.1), farK * 0.45);
 
   // window glass: faint sheen that drifts against the camera, soft vignette while engaged
   vec2 c = (vUv - 0.5) * vec2(uAspect, 1.0);
@@ -156,7 +173,7 @@ export default {
   ],
   create(engine, ctx) {
     const params = [
-      { id: 'depth', label: 'Depth', min: 0, max: 100, step: 1, value: 60 },
+      { id: 'depth', label: 'Depth', min: 0, max: 100, step: 1, value: 80 },
       { id: 'pivot', label: 'Pivot', min: 0, max: 100, step: 1, value: 45 },
       { id: 'idle', label: 'Idle drift', min: 0, max: 100, step: 1, value: 45 },
     ];
@@ -256,7 +273,7 @@ export default {
         if (isHome() && cam.e < 0.01) { c.copy(c.input, c.output); return; }
         c.draw(c.program(PREP_FS), { uTexel: [1 / c.size.w, 1 / c.size.h] }, prep);
         prep.mips();
-        const amt = 0.085 * (P('depth') / 60);
+        const amt = 0.085 * (P('depth') / 60) * 1.12;
         const off = [cam.x * amt, -cam.y * amt];
         const pivot = clamp(P('pivot') / 100, 0, 1);
         const dolly = cam.d * 0.6;

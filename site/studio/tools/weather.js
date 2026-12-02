@@ -195,20 +195,31 @@ void main() {
     col = mix(col, sc, m * 0.6);
   }
 
-  // fog: density grows with scene depth, painted + global
-  float dist = 0.08 + (1.0 - D) * 0.92;
+  // fog: aerial perspective. Optical thickness grows with distance (far = dense, near things poke out),
+  // the density field drifts as layered noise with a little parallax, and the colour is the scene's own ambient.
+  float far = 1.0 - D;
+  float dist = 0.04 + pow(far, 1.55) * 1.25;
+  dist *= 1.0 - 0.92 * smoothstep(0.52, 0.86, D);        // close things stay crisp
   vec2 fu = xform(uFM, uv);
   float F = texture(uFog, fu).r * inside01(fu) * uFogK;
-  float dens = uFogG * 0.9 + rain * 0.22;
+  float dens = uFogG * 0.85 + rain * 0.2;
+  vec2 drift = vec2(uWindAcc * 1.5 + uTime * 0.012, uTime * 0.02) * (0.5 + far);
   if (F > 0.002) {
-    float bil = 0.5 + 0.95 * fbm(p * 3.4 + vec2(uWindAcc * 1.5, uTime * 0.025));
-    dens += pow(F, 1.25) * 1.9 * bil;
+    float n1 = fbm(p * 2.6 + drift);
+    float n2 = fbm(p * 7.0 - drift * 1.7 + 3.1);
+    float bil = 0.35 + 1.15 * mix(n1, n2, 0.28) + 0.25 * (far - 0.5);
+    dens += pow(F, 1.5) * 1.9 * bil;
   }
   float fa = 0.0;
   if (dens > 0.002) {
-    fa = clamp(1.0 - exp(-dens * dist * 3.0), 0.0, 0.94);
-    vec3 fc = mix(vec3(0.80, 0.86, 0.93) * (0.30 + 0.95 * luma(lb)), lb * 1.25 + 0.08, 0.3);
-    col = mix(col, fc, fa);
+    fa = clamp(1.0 - exp(-dens * dist * 2.4), 0.0, 0.93);
+    vec3 amb = textureLod(uBlur, vec2(0.5), 6.0).rgb;           // overall scene ambient
+    float al = luma(amb);
+    vec3 skyc = mix(vec3(0.74, 0.80, 0.88), amb / max(al, 0.02), 0.45) * (0.30 + 1.05 * al);
+    vec3 fc = mix(skyc, lb * 1.15 + 0.06, 0.38 + 0.2 * (1.0 - far));
+    fc += 0.05 * (fbm(p * 5.0) - 0.5);
+    col = mix(col, col * 0.88 + fc * 0.12, fa * 0.5);     // veil: contrast loss first,
+    col = mix(col, fc, fa * fa * 0.55 + fa * 0.45);       // then the fog colour takes over with distance
   }
 
   // particles

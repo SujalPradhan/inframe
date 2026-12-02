@@ -13,7 +13,7 @@
 import { drawBrushCursor } from '../engine/brush.js';
 
 const LW = 320, LH = 180;          // selection grid
-const RW = 480, RH = 270;          // refined subject mask
+const RW = 960, RH = 540;          // refined subject mask (full-res, guided by the frame)
 const FW = 256, FH = 144;          // fill statistics (pull-push)
 const STEPS = [64, 32, 16, 8, 4, 2, 1, 16, 8, 4, 2, 1, 1];
 
@@ -173,8 +173,37 @@ void main() {
   lo *= smoothstep(0.3, 0.6, texture(uPrepE, vUv).a);
   float d = texture(uDepth, vUv).r;
   float band = smoothstep(s.z - uBandFar - 0.05, s.z - uBandFar - 0.025, d);
-  // near-binary inside (no ghostly half-alpha areas); bilinear upsampling gives the soft rim
+  // full-res, still stair-stepped (the flood grid is 3x coarser): the guided pass below snaps it to the frame
   outColor = vec4(smoothstep(0.4, 0.6, lo * band), 0.0, 0.0, 1.0);
+}`;
+
+// edge-aware (joint bilateral / guided) cleanup of the raw mask using the full-res frame + depth: pixels
+// only borrow mask values from neighbours that look alike (colour AND depth), so the cut-out boundary
+// follows the real image edge instead of the coarse selection grid. Then a ~1px feather.
+const GUIDE_FS = `
+uniform sampler2D uRaw, uInput, uDepth;
+void main() {
+  vec2 t = vec2(1.0 / 960.0, 1.0 / 540.0);
+  vec3 c0 = texture(uInput, vUv).rgb;
+  float d0 = texture(uDepth, vUv).r;
+  float m0 = texture(uRaw, vUv).r;
+  float acc = 0.0, ws = 0.0, accU = 0.0;
+  for (int j = -3; j <= 3; j++) for (int i = -3; i <= 3; i++) {
+    vec2 o = vec2(float(i), float(j)) * 1.9 * t;
+    vec3 c = texture(uInput, vUv + o).rgb;
+    float d = texture(uDepth, vUv + o).r;
+    vec3 dc = c - c0;
+    float sp = exp(-float(i * i + j * j) * 0.07);
+    float w = sp * exp(-dot(dc, dc) * 38.0) * exp(-(d - d0) * (d - d0) * 260.0);
+    float m = texture(uRaw, vUv + o).r;
+    acc += w * m; ws += w; accU += sp * m;
+  }
+  float f = acc / max(ws, 1e-4);
+  float u = accU / 17.0;                                   // plain blur: fallback where the guide is unreliable
+  f = mix(f, u, 0.18);
+  // sharpen to a crisp rim with ~1px of feather
+  float a = smoothstep(0.38, 0.62, mix(f, m0, 0.15));
+  outColor = vec4(a, 0.0, 0.0, 1.0);
 }`;
 
 // shared GLSL: the subject's soft mask
@@ -364,6 +393,7 @@ export default {
       { id: 'pull', label: 'Pull', min: 10, max: 100, step: 1, value: 60 },
       { id: 'band', label: 'Selection', min: 2, max: 30, step: 1, value: 11 },
       { id: 'tilt', label: 'Frame tilt', min: 0, max: 100, step: 1, value: 50 },
+      { id: 'hold', label: 'Hold on release', min: 0, max: 2, step: 0.05, value: 0.5 },
     ];
     const P = (id) => params.find((p) => p.id === id).value;
     const now = () => performance.now() / 1000;
@@ -377,6 +407,7 @@ export default {
         prepE: ctx.target(LW, LH, { format: 'rgba8' }),
         flood: [ctx.target(LW, LH, { format: 'r8', mipmap: true }), ctx.target(LW, LH, { format: 'r8', mipmap: true })],
         stats: ctx.target(LW, LH, { format: 'rgba16f', mipmap: true }),
+        subjRaw: ctx.target(RW, RH, { format: 'r8' }),
         subj: ctx.target(RW, RH, { format: 'r8', mipmap: true }),
         fill: ctx.target(FW, FH, { format: 'rgba16f', mipmap: true }),
       };
@@ -390,7 +421,7 @@ export default {
     let hover = null;
     const sp = { lift: 0, vl: 0, a: 0, va: 0, ox: 0, oy: 0, vox: 0, voy: 0, sc: 1, vsc: 0 };
     const tg = { lift: 0, a: 0, ox: 0, oy: 0, sc: 1 };
-    let extraScale = 1, scaleAtTwohand = 1, releasedAt = -1e9, pulse = 0, wheelPull = 0;
+    let extraScale = 1, scaleAtTwohand = 1, releasedAt = -1e9, pulse = 0, wheelPull = 0, holdUntil = 0, holdTg = null;
     let Hm = new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]), Hinv = Hm;
     let lastSelFrame = -1, lastPt = null;
 
@@ -424,7 +455,8 @@ export default {
       c.draw(c.program(STATS_FS), { uMask: T.mask.tex, uAllowed: T.prepE.tex }, T.stats);
       T.stats.mips();
       // 5) smooth full-ish res subject mask (crisp where depth has an edge)
-      c.draw(c.program(REFINE_FS), { uMask: T.mask.tex, uPrepE: T.prepE.tex, uSeed: T.seed[0].tex, uBandFar: bandFar(), uTexel: [1 / LW, 1 / LH] }, T.subj);
+      c.draw(c.program(REFINE_FS), { uMask: T.mask.tex, uPrepE: T.prepE.tex, uSeed: T.seed[0].tex, uBandFar: bandFar(), uTexel: [1 / LW, 1 / LH] }, T.subjRaw);
+      c.draw(c.program(GUIDE_FS), { uRaw: T.subjRaw.tex, uInput: c.input, uDepth: engine.tex.depth }, T.subj);
       T.subj.mips();
       lastSelFrame = engine.frameId;
     }
@@ -479,7 +511,11 @@ export default {
           tg.oy = -(h.y - grab.y0) * 0.9;
         }
         tg.sc = (1 + 0.8 * tg.lift) * extraScale;
+      } else if (holdTg && t < holdUntil) {
+        // sticky: stay popped for a beat after letting go, then spring back
+        Object.assign(tg, holdTg);
       } else {
+        holdTg = null;
         tg.lift = 0; tg.ox = 0; tg.oy = 0; tg.sc = 1;
         // the frame folds away just after the subject lands
         tg.a = t - releasedAt < 0.35 || sp.lift > 0.12 ? 1 : 0;
@@ -488,7 +524,8 @@ export default {
 
     function release() {
       if (!grab) return;
-      grab = null; releasedAt = now(); extraScale = 1;
+      holdTg = P('hold') > 0.01 && tg.lift > 0.3 ? { lift: tg.lift, a: 1, ox: tg.ox, oy: tg.oy, sc: tg.sc } : null;
+      grab = null; releasedAt = now(); holdUntil = releasedAt + P('hold'); extraScale = 1;
     }
 
     const live = () => grab || Math.abs(sp.lift) > 0.004 || Math.abs(sp.vl) > 0.01 || sp.a > 0.004 || Math.abs(sp.va) > 0.01;
@@ -497,7 +534,7 @@ export default {
       params,
       setParam(id, v) { const p = params.find((x) => x.id === id); if (p) p.value = v; },
       activate() { ensure(); },
-      deactivate() { release(); hover = null; },
+      deactivate() { release(); holdTg = null; hover = null; },
       onPointer(ev) {
         hover = ev;
         if (ev.type === 'down') {
@@ -552,7 +589,7 @@ export default {
           drawBrushCursor(c, p, r, { color: [1.0, 0.8, 0.95], fill: grab ? 1 : 0, alpha: grab ? 0.9 : 0.5, pulse: pulse > 0 ? 1 - pulse : 0 });
         }
       },
-      reset() { release(); },
+      reset() { release(); holdTg = null; },
       dispose() {},
     };
     return inst;

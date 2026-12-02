@@ -100,8 +100,14 @@ const HALO_FS = `
 #include common
 ${COMMON_LIGHT}
 uniform float uGlow, uTime;
+uniform sampler2D uInput;
 void main() {
   float s; normalAt(vUv, s);
+  // local scene brightness: glow lives in lit/bright areas, dark areas keep their blacks
+  vec2 bt = vec2(14.0 / 960.0, 14.0 / 540.0);
+  float lb = (luma(texture(uInput, vUv).rgb) * 2.0 + luma(texture(uInput, vUv + bt).rgb) + luma(texture(uInput, vUv - bt).rgb)
+            + luma(texture(uInput, vUv + bt * vec2(1.0, -1.0)).rgb) + luma(texture(uInput, vUv - bt * vec2(1.0, -1.0)).rgb)) / 6.0;
+  float sceneK = 0.24 + 0.76 * smoothstep(0.02, 0.38, lb);
   float jit = hash12(gl_FragCoord.xy + 7.0);
   vec3 H = vec3(0.0);
   for (int i = 0; i < ${MAXL}; i++) {
@@ -112,7 +118,7 @@ void main() {
     float sz = 0.016 + 0.02 * zl;
     float core = exp(-pow(r / sz, 1.2)) * 1.6;
     float bloom = 1.0 / (1.0 + pow(r / (sz * 4.0), 2.0)) * 0.26;
-    float wide = exp(-r / 0.22) * 0.07;
+    float wide = exp(-r / 0.22) * 0.05;
     float occ = smoothstep(zl - 0.03, zl + 0.07, s);        // surface nearer than the lamp hides the glow
     float vis = mix(1.0, 0.18, occ);
     // light shafts: march from the pixel to the lamp, count open samples
@@ -124,13 +130,13 @@ void main() {
       open += 1.0 - smoothstep(zl - 0.03, zl + 0.07, sd);
     }
     open /= 10.0;
-    float shaft = pow(open, 2.2) * (1.0 / (1.0 + pow(r / 0.30, 2.0))) * 0.30;
+    float shaft = pow(open, 2.2) * (1.0 / (1.0 + pow(r / 0.30, 2.0))) * 0.22;
     float mist = 0.85 + 0.3 * vnoise(vUv * vec2(9.0, 5.0) + vec2(uTime * 0.05, 0.0));
     vec3 c = uLC[i];
     float li = max(max(c.r, c.g), c.b) + 1e-3;
     vec3 tint = c / li;
-    float amt = (bloom + wide) * vis + shaft * mist * mix(0.6, 1.0, 1.0 - occ);
-    H += tint * min(li, 2.0) * amt + mix(tint, vec3(1.0), 0.75) * core * min(li, 2.0) * mix(1.0, 0.35, occ);
+    float amt = ((bloom + wide) * vis + shaft * mist * mix(0.6, 1.0, 1.0 - occ)) * sceneK;
+    H += tint * min(li, 2.0) * amt + mix(tint, vec3(1.0), 0.75) * core * min(li, 2.0) * mix(1.0, 0.35, occ) * mix(0.55, 1.0, sceneK);
   }
   outColor = vec4(H * uGlow, 1.0);
 }`;
@@ -170,12 +176,16 @@ void main() {
     spec += uLC[i] * sp * atten;
   }
   spec *= gloss * 0.55 * ir.a * uBright * uBump;
-  vec3 c = base * (1.0 - 0.5 * clamp(luma(ir.rgb), 0.0, 1.0)) + lit + spec + texture(uHalo, vUv).rgb;
-  // soft shoulder, highlights drift toward white
+  // additive light is tone-mapped (filmic exponential shoulder) so stacked lamps / glow never wash out,
+  // and it is gated by the surface's own brightness a little so deep blacks stay deep
+  vec3 haloC = texture(uHalo, vUv).rgb * (0.45 + 0.55 * smoothstep(0.0, 0.22, L0 + luma(ir.rgb) * 0.25));
+  vec3 add = lit + spec + haloC;
+  vec3 tm = 1.0 - exp(-add * 1.7);
+  vec3 c = base * (1.0 - 0.5 * clamp(luma(ir.rgb), 0.0, 1.0)) * (1.0 - 0.35 * tm) + tm * 0.97;
+  // keep the blacks: a gentle contrast curve around the shadows
+  c = c * mix(1.0, smoothstep(0.0, 0.14, max(max(c.r, c.g), c.b)) * 0.25 + 0.75, dk * 0.8);
   float m = max(max(c.r, c.g), c.b);
-  float mm = m > 0.8 ? 0.8 + 0.2 * (1.0 - exp(-(m - 0.8) / 0.2)) : m;
-  c *= mm / max(m, 1e-4);
-  c = mix(c, vec3(mm), smoothstep(0.85, 1.9, m) * 0.5);
+  c = mix(c, vec3(m), smoothstep(0.85, 1.6, m) * 0.35);
   // fade in/out as a whole
   vec3 outc = mix(col, c, smoothstep(0.0, 1.0, uFade));
   outColor = vec4(outc, 1.0);
@@ -425,10 +435,10 @@ export default {
           c.draw(c.program(NORMAL_FS), { uStride: 3.0 }, norm);
         }
         c.draw(c.program(IRR_FS), { ...common, uR0: P('reach'), uBump: relief }, irr);
-        c.draw(c.program(HALO_FS), { ...common, uGlow: P('glow'), uTime: c.time }, halo);
+        c.draw(c.program(HALO_FS), { ...common, uGlow: P('glow'), uTime: c.time, uInput: c.input }, halo);
         c.draw(c.program(COMPOSITE_FS), {
           ...common, uInput: c.input, uIrr: irr.tex, uHalo: halo.tex,
-          uDark: P('dark'), uFade: fade, uBright: P("bright") * 1.25, uR0: P('reach'), uBump: relief, uTime: c.time,
+          uDark: P('dark'), uFade: fade, uBright: P("bright") * 1.75, uR0: P('reach'), uBump: relief, uTime: c.time,
         });
       },
       overlay(c) {

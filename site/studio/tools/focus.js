@@ -24,18 +24,22 @@ uniform float uRate, uActive;
 void main() {
   float prev = texture(uPrev, vec2(0.5)).r;
   vec2 px = 1.0 / vec2(960.0, 540.0);
-  float s[9];
+  // 5x5-ish window (13 taps: centre + 2 rings), sorted; take the 62nd percentile (depth: 1 = near) so a thin
+  // branch / wire under a fingertip still registers instead of being outvoted by the sky behind it
+  float s[13];
   s[0] = texture(uDepth, uP).r;
-  for (int i = 0; i < 8; i++) {
-    float a = float(i) * 0.785398;
-    s[i + 1] = texture(uDepth, uP + vec2(cos(a), sin(a)) * px * 7.0).r;
+  for (int i = 0; i < 6; i++) {
+    float a = float(i) * 1.0471976;
+    vec2 dir = vec2(cos(a), sin(a));
+    s[i + 1] = texture(uDepth, uP + dir * px * 3.5).r;
+    s[i + 7] = texture(uDepth, uP + dir.yx * vec2(1.0, -1.0) * px * 8.0).r;
   }
-  float best = s[0], bestScore = 1e9;
-  for (int i = 0; i < 9; i++) {
-    float sc = 0.0;
-    for (int j = 0; j < 9; j++) sc += abs(s[i] - s[j]);
-    if (sc < bestScore) { bestScore = sc; best = s[i]; }
+  for (int i = 1; i < 13; i++) {
+    float v = s[i]; int j = i - 1;
+    while (j >= 0 && s[j] > v) { s[j + 1] = s[j]; j--; }
+    s[j + 1] = v;
   }
+  float best = mix(s[7], s[8], 0.4);
   float t = uActive > 0.5 ? best : prev;
   float d = t - prev;
   float st = d * uRate;
@@ -225,6 +229,7 @@ export default {
       activate() { ensure(); engaged = true; fadeTarget = 1; },
       deactivate() { down = false; },
       onPointer(ev) {
+        if (ev.x != null && ev.y != null) { tx = ev.x; ty = ev.y; havePointer = true; if (!engaged) { engaged = true; fadeTarget = 1; } }
         if (ev.type === 'down') { if (!engaged) { engaged = true; fadeTarget = 1; } down = true; apStart = P('aperture'); zStart = ev.z ?? 0.5; snap = 1; peak = 1; }
         else if (ev.type === 'up') down = false;
         else if (ev.type === 'move' && down && ev.source === 'hand') {
@@ -248,8 +253,8 @@ export default {
 
         // pointer -> focus target
         const p = engine.input.primary;
-        pointerPresent = !!(p && p.present && p.inside !== false);
-        if (pointerPresent) { tx = p.x; ty = p.y; havePointer = true; }
+        pointerPresent = !!(p && p.present);
+        if (pointerPresent) { tx = clamp(p.x, 0, 1); ty = clamp(p.y, 0, 1); havePointer = true; }
         const dn = engine.input.pointerDown;
         const kPos = 1 - Math.exp(-dt * 22);
         px += (tx - px) * kPos; py += (ty - py) * kPos;

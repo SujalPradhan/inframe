@@ -453,7 +453,7 @@ export function createInput(engine, opts = {}) {
       if (touches.size >= 2 && twohand) { const [a, b] = [...touches.values()]; twohandUpdate(a, b, 'touch'); return; }
     }
     // coalesced events give smoother strokes on fast drags
-    const list = e.getCoalescedEvents ? e.getCoalescedEvents() : null;
+    const list = e.isTrusted && e.getCoalescedEvents ? e.getCoalescedEvents() : null;   // synthetic events (showcase) have none
     const evs = list && list.length ? list : [e];
     for (const ce of evs) {
       setMouseFrom(ce);
@@ -483,7 +483,9 @@ export function createInput(engine, opts = {}) {
   function onWheel(e) {
     e.preventDefault();
     const unit = e.deltaMode === 1 ? 33 : e.deltaMode === 2 ? 400 : 1;
-    const delta = (e.deltaY * unit) / 100;   // +1 per notch, + = scroll down / pinch-out on trackpads
+    // shift+wheel reports deltaX on Windows/Linux: fall back to it so shift-scroll still works
+    const raw = e.deltaY || e.deltaX;
+    const delta = (raw * unit) / 100;   // +1 per notch, + = scroll down / pinch-out on trackpads
     setMouseFrom(e);
     gesture({ type: 'wheel', delta, x: mouse.x, y: mouse.y, ctrl: e.ctrlKey, shift: e.shiftKey, source: 'mouse' });
   }

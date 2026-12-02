@@ -31,12 +31,12 @@
 <video id="cam" muted playsinline></video>
 <script type="module">
 import { createEngine } from './engine/engine.js';
-import tools from './tools/index.js';
+import tools, { CHAIN_ORDER } from './tools/index.js';
 
 const q = new URLSearchParams(location.search);
 const mouseOnly = q.has('mouse');
 const $ = (s) => document.querySelector(s);
-const engine = await createEngine($('#view'), { historyFrames: 48, historyWidth: 480 });
+const engine = await createEngine($('#view'), { historyFrames: 96, historyWidth: 480, chainOrder: CHAIN_ORDER });
 window.engine = engine;
 
 const clips = (await (await fetch('../clips/clips.json')).json()).map((c) => ({

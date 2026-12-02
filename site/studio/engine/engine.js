@@ -89,13 +89,14 @@ const FLIP = new Float32Array([1, 0, 0, 0, -1, 0, 0, 1, 1]); // GL uv <-> top-le
 
 /**
  * createEngine(canvas, opts)
- * opts: historyFrames=48, historyWidth=480, fit='contain'|'cover', hands=false (start the camera now),
- *       mouse=true (bind pointer events on the canvas), maxDpr=2, background=[r,g,b]
+ * opts: historyFrames=96, historyWidth=480, fit='contain'|'cover', hands=false (start the camera now),
+ *       mouse=true (bind pointer events on the canvas), maxDpr=2, background=[r,g,b],
+ *       chainOrder=[ids] (pass-chain order; default = add order), quality='auto'|'high'|'low'
  */
 export async function createEngine(canvas, opts = {}) {
   const o = {
-    historyFrames: 48, historyWidth: 480, fit: 'contain', hands: false, mouse: true, maxDpr: 2,
-    background: [0, 0, 0], ...opts,
+    historyFrames: 96, historyWidth: 480, fit: 'contain', hands: false, mouse: true, maxDpr: 2,
+    background: [0, 0, 0], chainOrder: null, quality: 'auto', ...opts,
   };
   const gl = canvas.getContext('webgl2', {
     alpha: false, antialias: false, depth: false, stencil: false, premultipliedAlpha: false,
@@ -185,13 +186,17 @@ export async function createEngine(canvas, opts = {}) {
     rvfcHandle = video.requestVideoFrameCallback(onVideoFrame);
   }
 
+  // ---- quality: 'high' | 'low'. 'auto' starts high and drops to low after ~3 s under 30 fps.
+  let quality = o.quality === 'low' ? 'low' : 'high';
+  let autoQuality = o.quality === 'auto', slowT = 0;
+
   // ---- canvas sizing / fit
   let dpr = 1, rect = { x: 0, y: 0, w: W, h: H }; // video rect inside the drawing buffer (px, GL origin bottom-left)
   let cssRect = { left: 0, top: 0, width: 1, height: 1 };
   function layout() {
     const r = canvas.getBoundingClientRect();
     cssRect = r;
-    dpr = Math.min(o.maxDpr, window.devicePixelRatio || 1);
+    dpr = Math.min(quality === 'low' ? Math.min(1, o.maxDpr) : o.maxDpr, window.devicePixelRatio || 1);
     const bw = Math.max(1, Math.round(r.width * dpr)), bh = Math.max(1, Math.round(r.height * dpr));
     if (canvas.width !== bw || canvas.height !== bh) { canvas.width = bw; canvas.height = bh; }
     const va = W / H, ca = bw / bh;
@@ -353,7 +358,15 @@ export async function createEngine(canvas, opts = {}) {
     const cpu0 = performance.now();
     dt = Math.min(0.1, Math.max(1e-3, (now - lastNow) / 1000)); lastNow = now;
     fpsAcc += dt; fpsN++;
-    if (now - fpsT > 500) { fps = fpsN / fpsAcc; fpsAcc = 0; fpsN = 0; fpsT = now; }
+    if (now - fpsT > 500) {
+      const span = (now - fpsT) / 1000;
+      fps = fpsN / fpsAcc; fpsAcc = 0; fpsN = 0; fpsT = now;
+      // performance guard: sustained < 30 fps while visible → quality 'low' (lower DPR, tools may halve work)
+      if (autoQuality && quality === 'high' && clipReady && !document.hidden && span < 1.5) {
+        slowT = fps < 30 ? slowT + span : Math.max(0, slowT - span);
+        if (slowT >= 3) setQuality('low', true);
+      }
+    }
     if (!running) return;
 
     input.tick(now);
@@ -434,6 +447,22 @@ export async function createEngine(canvas, opts = {}) {
     return new Promise((res, rej) => c.toBlob((b) => (b ? res(b) : rej(new Error('snapshot failed'))), 'image/png'));
   }
 
+  function setQuality(q, auto = false) {
+    q = q === 'low' ? 'low' : 'high';
+    if (!auto) autoQuality = false;
+    if (q === quality) return;
+    quality = q; slowT = 0;
+    layout();
+    ev.emit('quality', { quality, auto });
+  }
+
+  function sortChain() {
+    const order = o.chainOrder;
+    if (!order) return;
+    const rank = (t) => { const i = order.indexOf(t.module.id); return i < 0 ? 1e3 : i; };
+    tools.sort((a, b) => rank(a) - rank(b));
+  }
+
   // ---------------------------------------------------------------- public API
   const engine = {
     gl, canvas, size: { w: W, h: H }, video,
@@ -452,6 +481,13 @@ export async function createEngine(canvas, opts = {}) {
     get tools() { return tools.map((t) => t.instance); },
     get plateMode() { return plate.mode; },
     get fit() { return o.fit; },
+    /** 'high' | 'low'. Tools may read it to halve expensive work (e.g. fewer samples, half-res targets). */
+    get quality() { return quality; },
+    /** set 'high' | 'low' (turns automatic switching off), or 'auto' to re-enable the guard */
+    setQuality(q) { if (q === 'auto') { autoQuality = true; return; } setQuality(q); },
+    /** pass-chain order by tool id (tools not listed run last, in add order) */
+    setChainOrder(ids) { o.chainOrder = ids ? [...ids] : null; sortChain(); },
+    get chainOrder() { return tools.map((t) => t.module.id); },
     setFit(f) { o.fit = f === 'cover' ? 'cover' : 'contain'; layout(); },
     /** layer index (float) of the frame `framesAgo` frames before the newest one in the history ring */
     historyLayer(framesAgo = 0) {
@@ -520,6 +556,7 @@ export async function createEngine(canvas, opts = {}) {
       rec.instance.id ??= module.id;
       if (!rec.instance.params && module.params) rec.instance.params = module.params.map((p) => ({ ...p }));
       tools.push(rec);
+      sortChain();
       return rec.instance;
     },
     getTool(id) { return tools.find((t) => t.module.id === id)?.instance || null; },

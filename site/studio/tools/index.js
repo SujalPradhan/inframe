@@ -1,19 +1,42 @@
-// Tool registry: ordered list of tool modules (order = dock order = pass-chain order).
-// Every roster id is imported dynamically; a missing or broken module is skipped, so tool
-// authors only add their own file (site/studio/tools/<id>.js) and never edit this list.
-// Pass-chain order matters: geometry (parallax/liquify/lens) runs early, time edits next,
-// additive looks and lights after, overlays like neon/weather/portal late, grade last.
-export const ROSTER = [
-  'parallax', 'popout', 'liquify', 'timewarp', 'freeze', 'erase', 'clone',
-  'portal', 'focus', 'slice', 'light', 'neon', 'weather', 'lens', 'grade',
+// Tool registry. Two orders matter and they are different:
+//  - DOCK: what people see, left to right (and keys 1-9, 0, -, =). Most fun / easiest first.
+//  - CHAIN: the order the engine runs each tool's render() pass. Geometry first (it moves pixels
+//    around), then time edits (they read the frame/history), portals, optical looks and lights,
+//    weather and neon on top, the lens loupe last so it magnifies everything below it.
+import parallax from './parallax.js';
+import popout from './popout.js';
+import liquify from './liquify.js';
+import timewarp from './timewarp.js';
+import freeze from './freeze.js';
+import erase from './erase.js';
+import clone from './clone.js';
+import portal from './portal.js';
+import focus from './focus.js';
+import slice from './slice.js';
+import light from './light.js';
+import grade from './grade.js';
+import weather from './weather.js';
+import neon from './neon.js';
+import lens from './lens.js';
+
+const ALL = { parallax, popout, liquify, timewarp, freeze, erase, clone, portal, focus, slice, light, grade, weather, neon, lens };
+
+export const DOCK_ORDER = [
+  'freeze', 'erase', 'clone', 'popout', 'light', 'grade', 'weather', 'neon',
+  'portal', 'timewarp', 'parallax', 'focus', 'slice', 'liquify', 'lens',
 ];
-const loaded = await Promise.allSettled(ROSTER.map((id) => import(`./${id}.js`)));
-export const tools = loaded
-  .map((r, i) => {
-    if (r.status === 'fulfilled' && r.value?.default?.create) return r.value.default;
-    if (r.status === 'rejected' && !/Failed to fetch|404|Importing a module script failed|error loading dynamically/i.test(String(r.reason)))
-      console.warn(`[inframe] tool "${ROSTER[i]}" failed to load:`, r.reason);
-    return null;
-  })
-  .filter(Boolean);
-export default tools;
+export const CHAIN_ORDER = [
+  'parallax', 'popout', 'liquify',
+  'timewarp', 'freeze', 'erase', 'clone',
+  'portal',
+  'focus', 'slice', 'light', 'grade', 'weather', 'neon',
+  'lens',
+];
+
+const pick = (ids) => ids.map((id) => ALL[id]).filter((m) => m && typeof m.create === 'function');
+/** tool modules in dock order */
+export const dock = pick(DOCK_ORDER);
+/** tool modules in pass-chain order (add them to the engine in this order) */
+export const chain = pick(CHAIN_ORDER);
+export const tools = dock;
+export default dock;

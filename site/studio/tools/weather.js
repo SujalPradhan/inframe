@@ -532,7 +532,7 @@ export default {
         c.draw(c.program(WEATHER_FS), {
           uInput: c.input, uBlur: blurT.tex, uSurf: surf[0].tex, uFog: fogT[0].tex, uFM: mask.matrix(0),
           uRain: rainE * clearK, uSnow: snowE * clearK, uFogG: fogGE * clearK, uWet: wetE * clearK, uAccK: clearK, uFogK: clearK,
-          uDebug: globalThis.__weatherDebug | 0, uTR: TR, uTS: TS, uWindAcc: windAcc, uWind: windNow,
+          uDebug: 0, uTR: TR, uTS: TS, uWindAcc: windAcc, uWind: windNow,
         });
       },
       overlay(c) {

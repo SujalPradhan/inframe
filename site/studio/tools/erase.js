@@ -210,7 +210,7 @@ export default {
         statA.mips(); statB.mips();
         c.draw(c.program(COMPOSITE_FS), {
           uInput: c.input, uMask: mask.tex, uProg: prog[0].tex, uMM: mm,
-          uStatA: statA.tex, uStatB: statB.tex, uFade: fade, uDebug: globalThis.__eraseDebug | 0, uMaxLod: Math.floor(Math.log2(STATS_W)),
+          uStatA: statA.tex, uStatB: statB.tex, uFade: fade, uDebug: 0, uMaxLod: Math.floor(Math.log2(STATS_W)),
         });
       },
       overlay(c) {

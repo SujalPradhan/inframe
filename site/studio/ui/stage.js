@@ -98,7 +98,7 @@ export function createStage({ engine, tools, chain, clips, handsMode, onEnableHa
       input._sync = () => { if (document.activeElement !== input && +input.value !== +p.value) { input.value = p.value; paint(); } };
       el.append(h('label', { class: 'param' }, p.label || p.id, input));
     }
-    const n = paramCount = ps?.length || 0; el.style.setProperty('--cols', String(Math.max(1, n <= 3 ? n : Math.ceil(n / 2))));
+    const n = paramCount = ps?.length || 0; el.style.setProperty('--cols', String(Math.max(1, n <= 3 ? n : Math.ceil(n / 2)))); el.style.setProperty('--cols2', String(Math.max(1, Math.min(2, n))));
     el.append(suggestEl);
     if (!ps?.length) el.classList.add('only-suggest'); else el.classList.remove('only-suggest');
   }

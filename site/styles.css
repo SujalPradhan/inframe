@@ -408,3 +408,14 @@ body.showcase .coach,body.showcase .nudge{display:none!important}
 .clip.loading::after{content:"";position:absolute;inset:0;margin:auto;width:16px;height:16px;border-radius:50%;border:2px solid rgba(255,255,255,.3);border-top-color:#fff;animation:spin .7s linear infinite}
 @keyframes spin{to{transform:rotate(360deg)}}
 @media (max-width:720px){.params{position:static;max-width:100%;width:auto}}
+/* 15 tools make the dock ~730 px: below ~1240 px wide it gets its own row under clips / actions */
+@media (min-width:721px) and (max-width:1240px){
+  .hud-bottom{grid-template-columns:1fr 1fr;grid-template-areas:"bl br" "st st";row-gap:10px}
+  .hud-bl{grid-area:bl}.hud-br{grid-area:br;align-self:end}.bottom-stack{grid-area:st}
+  .hud-bl .credit{display:none}
+  .coach{bottom:calc(max(16px,env(safe-area-inset-bottom)) + 136px)}
+  .params{max-width:min(92vw,360px);grid-template-columns:repeat(var(--cols2,2),auto);gap:4px 12px;padding:6px 12px}
+  .params .param{font-size:11px}.params input[type=range]{width:76px}
+  .coach{max-width:min(30vw,300px)}
+}
+@media (max-width:900px){.land-body{flex:none;overflow:visible;min-height:0}}

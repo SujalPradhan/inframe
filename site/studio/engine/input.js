@@ -295,7 +295,9 @@ export function createInput(engine, opts = {}) {
     h.tip = { x: f.tx.filter(tx, t), y: f.ty.filter(ty, t) };
     const r = f.ratio.filter(ratio, t);
     h.pinchStrength = clamp(1 - (r - 0.25) / (0.95 - 0.25), 0, 1);
-    const want = h.pinch ? r < PINCH_OFF : r < PINCH_ON;
+    // a fist also brings the thumb tip close to the index, but its index tip is curled in toward the wrist
+    const indexCurled = d2(lm[8], lm[0]) < d2(lm[5], lm[0]) * 1.08;
+    const want = !indexCurled && (h.pinch ? r < PINCH_OFF : r < PINCH_ON);
     if (want === h.pinch) f.streak = 0; else if (++f.streak >= 2) { h.pinch = want; f.streak = 0; }
     h.palmOpen = nExt >= 4 && thumbOut && r > 0.75 && !h.pinch;
     h.fist = nExt === 0 && !h.pinch && r > 0.15;
@@ -362,8 +364,8 @@ export function createInput(engine, opts = {}) {
     for (const h of ps) {
       const f = filt[h.id];
       // palm hold (still, open)
-      const still = Math.hypot(h.vx, h.vy) < 0.6;
-      f.palmT = h.palmOpen && still ? f.palmT + dt : (h.palmOpen ? Math.max(0, f.palmT - dt * 0.5) : 0);
+      const still = Math.hypot(h.vx, h.vy) < 0.12;
+      f.palmT = h.palmOpen && still ? f.palmT + dt : (h.palmOpen ? Math.max(0, f.palmT - dt * 2) : 0);
       h.palmHold = clamp(f.palmT / PALM_HOLD_S, 0, 1);
       if (f.palmT >= PALM_HOLD_S && !f.palmFired) { f.palmFired = true; gesture({ type: 'palm-hold', hand: h.id, x: h.x, y: h.y, source: 'hand', both: ps.length === 2 && ps.every((q) => q.palmOpen) }); }
       if (!h.palmOpen) f.palmFired = false;

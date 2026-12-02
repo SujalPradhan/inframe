@@ -44,7 +44,7 @@ export function createShowcase({ engine, stage, clips, root }) {
   }
 
   // move along a path of [x, y] video points over ms (pressed = drag)
-  async function path(r, pts, ms, pressed) {
+  async function path(r, pts, ms, pressed, keep = false) {
     if (!alive(r)) return;
     const seg = [];
     let total = 0;
@@ -64,7 +64,7 @@ export function createShowcase({ engine, stage, clips, root }) {
       if (k >= 1) break;
       await sleep(16);
     }
-    if (pressed) release();
+    if (pressed && !keep) release();
   }
   function release() {
     if (!down) return;
@@ -72,60 +72,96 @@ export function createShowcase({ engine, stage, clips, root }) {
     send('pointerup', ...last);
   }
   async function glide(r, to, ms = 700) { await path(r, [last, to], ms, false); }
-  async function tap(r, p) { await glide(r, p, 600); if (!alive(r)) return; await path(r, [p, [p[0] + 0.002, p[1]]], 160, true); }
+  async function tap(r, p) { await glide(r, p, 420); if (!alive(r)) return; await path(r, [p, [p[0] + 0.002, p[1]]], 160, true); }
   async function wait(r, ms) { const t = performance.now() + ms; while (alive(r) && performance.now() < t) await sleep(50); }
-  async function clip(r, id) {
+  // change clip (with the stage's loading card + soft crossfade) or, on the same clip, soft-reset every edit
+  async function scene_clip(r, id) {
     const i = clipIndex(id);
     if (i < 0 || !alive(r)) return;
-    engine.resetAll();
-    await wait(r, 500);
-    if (alive(r)) await stage.setClip(i);
-    await wait(r, 600);
+    if (engine.clip?.id !== id) await stage.setClip(i, { reset: true });
+    else await stage.softReset();
+    await wait(r, 250);
   }
-  const tool = (id) => stage.setTool(id, { silent: true });
+  // drive a tool and make sure the dock + engine really are on it before the caption goes up
+  async function drive(r, id) {
+    for (let k = 0; k < 6 && alive(r); k++) {
+      stage.setTool(id, { silent: true });
+      if (stage.activeId === id && engine.activeToolId === id) return true;
+      await wait(r, 120);
+    }
+    return stage.activeId === id;
+  }
 
   const circle = (cx, cy, rx, ry, turns = 1, a0 = -Math.PI / 2, n = 48) =>
     Array.from({ length: n + 1 }, (_, i) => { const a = a0 + (i / n) * turns * Math.PI * 2; return [cx + Math.cos(a) * rx, cy + Math.sin(a) * ry]; });
   const spiral = (cx, cy, r0, r1, turns, n = 90) =>
     Array.from({ length: n + 1 }, (_, i) => { const k = i / n, a = k * turns * Math.PI * 2, r = r0 + (r1 - r0) * k; return [cx + Math.cos(a) * r * 0.5625, cy + Math.sin(a) * r]; });
 
-  // the tour: each scene = [tool, title, caption, async play(r)]
+  // the tour: [clip, tool, title, caption, play]. Each scene starts clean (soft reset), shows its effect within ~2 s and lasts ~6-8 s.
   const scenes = [
-    ['city', 'freeze', 'Freeze', 'Paint a stripe and time stops inside it', async (r) => {
-      await glide(r, [0.6, 0.12]);
-      await path(r, [[0.6, 0.12], [0.66, 0.3], [0.6, 0.5], [0.66, 0.7], [0.61, 0.95]], 2600, true);
-      await wait(r, 3200);
-    }],
     ['city', 'portal', 'Portal', 'Draw a loop in the air to open a door to another clip', async (r) => {
-      await glide(r, [0.78, 0.3]);
-      await path(r, circle(0.78, 0.55, 0.11, 0.25, 1.05), 2200, true);
-      await wait(r, 3600);
+      await glide(r, [0.78, 0.3], 450);
+      await path(r, circle(0.78, 0.55, 0.11, 0.25, 1.05), 1700, true);
+      await wait(r, 2600);
+      await glide(r, [0.78, 0.55], 400);
+      wheel(120, 0.78, 0.55, true);   // shift + wheel flips the portal to the next clip
+      await wait(r, 1700);
+    }],
+    ['city', 'freeze', 'Freeze', 'Paint a stripe and time stops inside it', async (r) => {
+      await glide(r, [0.6, 0.12], 450);
+      await path(r, [[0.6, 0.12], [0.66, 0.3], [0.6, 0.5], [0.66, 0.7], [0.61, 0.95]], 1700, true);
+      await wait(r, 4600);
     }],
     ['night', 'erase', 'Vanish', 'Scrub over the crossing and the people disappear', async (r) => {
-      await glide(r, [0.36, 0.42]);
+      await glide(r, [0.24, 0.5], 450);
       const z = [];
-      for (let i = 0; i <= 6; i++) z.push([0.36 + (i % 2) * 0.24, 0.42 + i * 0.05]);
-      await path(r, z, 3000, true);
-      await wait(r, 3000);
-    }],
-    ['night', 'light', 'Hand Light', 'Drop lights into the night scene', async (r) => {
-      for (const p of [[0.22, 0.62], [0.5, 0.78], [0.76, 0.52]]) { await tap(r, p); await wait(r, 500); }
-      await glide(r, [0.45, 0.35], 1400);
-      await wait(r, 1800);
+      for (let i = 0; i <= 6; i++) z.push([0.24 + (i % 2) * 0.18, 0.5 + i * 0.045]);
+      await path(r, z, 2200, true);
+      await wait(r, 4000);
     }],
     ['night', 'neon', 'Neon', 'Draw glowing tubes that stick to the walls', async (r) => {
-      await glide(r, [0.86, 0.3]);
-      await path(r, spiral(0.86, 0.3, 0.015, 0.14, 2.2), 2600, true);
-      await wait(r, 300);
-      await path(r, [[0.06, 0.25], [0.12, 0.17], [0.2, 0.25], [0.28, 0.17], [0.36, 0.25]], 1500, true);
-      await wait(r, 2600);
+      await glide(r, [0.86, 0.3], 450);
+      await path(r, spiral(0.86, 0.3, 0.015, 0.14, 2.2), 1700, true);
+      await wait(r, 200);
+      await path(r, [[0.06, 0.25], [0.12, 0.17], [0.2, 0.25], [0.28, 0.17], [0.36, 0.25]], 1200, true);
+      await wait(r, 3200);
     }],
     ['night', 'weather', 'Weather', 'Flick down for rain, up for snow', async (r) => {
-      await glide(r, [0.5, 0.25]);
+      await glide(r, [0.5, 0.25], 400);
       await path(r, [[0.5, 0.25], [0.5, 0.75]], 260, false);
-      await wait(r, 3200);
+      await wait(r, 3000);
       await path(r, [[0.5, 0.75], [0.5, 0.2]], 260, false);
-      await wait(r, 3400);
+      await wait(r, 3000);
+    }],
+    ['ad', 'light', 'Hand Light', 'Your hand is a lamp: drop colored lights into the scene', async (r) => {
+      for (const p of [[0.3, 0.55], [0.55, 0.64], [0.78, 0.5]]) { await tap(r, p); await wait(r, 350); }
+      await glide(r, [0.5, 0.4], 1500);
+      await wait(r, 1600);
+    }],
+    ['football', 'clone', 'Clone', 'Pinch a player and drag: a live copy keeps playing', async (r) => {
+      await glide(r, [0.2, 0.46], 450);
+      await path(r, [[0.2, 0.46], [0.36, 0.52], [0.46, 0.62]], 1300, true);
+      await wait(r, 300);
+      await glide(r, [0.2, 0.46], 500);
+      await path(r, [[0.2, 0.46], [0.45, 0.4], [0.72, 0.62]], 1300, true);
+      await wait(r, 3200);
+    }],
+    ['travel', 'popout', 'Pop Out', 'Grab someone and pull them out of the frame', async (r) => {
+      await glide(r, [0.34, 0.62], 450);
+      await path(r, [[0.34, 0.62], [0.4, 0.55], [0.5, 0.46]], 1400, true, true);
+      await wait(r, 4200);
+      release();
+      await wait(r, 800);
+    }],
+    ['nature', 'grade', 'Day / Night', 'Turn the clock on the whole scene', async (r) => {
+      await glide(r, [0.15, 0.4], 450);
+      await path(r, [[0.15, 0.4], [0.88, 0.4]], 3800, true);
+      await wait(r, 2200);
+    }],
+    ['music', 'parallax', 'Look Around', 'Move your hand and peek around inside the flat clip', async (r) => {
+      await glide(r, [0.5, 0.5], 450);
+      await path(r, circle(0.5, 0.5, 0.34, 0.34, 1.5, 0), 4800);
+      await wait(r, 1600);
     }],
   ];
 
@@ -136,17 +172,18 @@ export function createShowcase({ engine, stage, clips, root }) {
       for (let i = 0; i < scenes.length && alive(r); i++) {
         const [clipId, id, title, text, play] = scenes[i];
         if (!engine.getTool(id)) continue;
-        if (engine.clip?.id !== clipId) await clip(r, clipId);
+        const nx = scenes[(i + 1) % scenes.length][0];
+        await scene_clip(r, clipId);
         if (!alive(r)) break;
-        tool(id);
+        if (!(await drive(r, id))) continue;
         caption(title, text, i + 1, scenes.length);
-        await wait(r, 700);
+        if (nx !== clipId) stage.prefetch?.(clipIndex(nx));   // warm the next clip while this one plays
         await play(r);
+        release();
       }
       if (!alive(r)) break;
       caption('15 tools', 'Freeze, vanish, relight, rain, neon, portals, rewind… all with your hands', scenes.length, scenes.length);
-      await wait(r, 2600);
-      if (alive(r)) { engine.resetAll(); await wait(r, 900); }
+      await wait(r, 2400);
     }
   }
 

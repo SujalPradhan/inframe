@@ -4,8 +4,8 @@ import { createHandsFx } from './hands-fx.js';
 import { createCoach, createWatch } from './coach.js';
 import { createShowcase } from './showcase.js';
 
-// Keyboard: 1-9, then 0, -, = for tools 10-12; [ ] cycle through all of them.
-export const TOOL_KEYS = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '-', '='];
+// Keyboard: 1-9, then 0, -, = for tools 10-12, then Q W E for tools 13-15 (R is reset all); [ ] cycle through all of them.
+export const TOOL_KEYS = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '-', '=', 'Q', 'W', 'E'];
 // Clip a tool looks best on (shown as a subtle "Try on …" chip when you are on another clip).
 const SUGGEST = { light: 'night', neon: 'night', weather: 'nature', grade: 'city', erase: 'city', freeze: 'city', portal: 'city', slice: 'night', focus: 'travel', liquify: 'nature' };
 
@@ -126,14 +126,35 @@ export function createStage({ engine, tools, chain, clips, handsMode, onEnableHa
   const clipsEl = $('#clips'), ambient = $('#ambient');
   clips.forEach((c, i) => clipsEl.append(h('button', { class: 'clip', type: 'button', role: 'tab', 'aria-label': c.title, title: c.title, onclick: () => setClip(i) }, h('img', { src: c.poster, alt: '', draggable: 'false' }), h('span', {}, c.title))));
   let loadingClip = null;
+  // loading card: while a clip streams in, its poster fades in over the old frame with a thin progress shimmer
+  const loadPoster = h('img', { alt: '', draggable: 'false' });
+  const loadTitle = h('b', {});
+  const loadEl = h('div', { class: 'cliploading', 'aria-live': 'polite' }, loadPoster, h('div', { class: 'cl-card glass' }, loadTitle, h('i', { class: 'cl-bar' })));
+  $('#viewbox').append(loadEl);
   // prefetch: warm the HTTP cache for a clip (video + key plates) so switching is near-instant
   const fetched = new Set();
   function prefetch(i) {
     const c = clips[(i + clips.length) % clips.length]; if (!c || fetched.has(c.id)) return; fetched.add(c.id);
-    fetch(c.src).then(r => r.blob()).catch(() => {});
+    fetch(c.src, { priority: 'low' }).then(r => r.blob()).catch(() => {});
     if (c.plates) {
       const base = new URL('./', new URL(c.plates, location.href));
       fetch(c.plates).then(r => r.json()).then(m => (m.files || []).forEach(f => { const im = new Image(); im.src = new URL(f, base).href; })).catch(() => {});
+    }
+  }
+  // idle warm-up: once the stage is up, fetch every other clip one at a time (never while one is loading, a tab is hidden, or on
+  // data-saver / slow links) so the first switch to each clip is near-instant
+  async function warmAll() {
+    const conn = navigator.connection; if (conn?.saveData || /(^|-)2g$/.test(conn?.effectiveType || '')) return;
+    const idle = () => new Promise(r => (window.requestIdleCallback ? requestIdleCallback(() => r(), { timeout: 3000 }) : setTimeout(r, 400)));
+    for (let n = 1; n < clips.length && !destroyed; n++) {
+      const c = clips[(Math.max(0, clipIdx) + n) % clips.length]; if (fetched.has(c.id)) continue;
+      while ((document.hidden || loadingClip) && !destroyed) await new Promise(r => setTimeout(r, 1000));
+      await idle(); fetched.add(c.id);
+      try {
+        const r = await fetch(c.src, { priority: 'low' }); await r.blob();
+        if (c.plates) { const base = new URL('./', new URL(c.plates, location.href)); const m = await (await fetch(c.plates, { priority: 'low' })).json(); (m.files || []).forEach(f => { const im = new Image(); im.src = new URL(f, base).href; }); }
+      } catch {}
+      await new Promise(r => setTimeout(r, 400));
     }
   }
   $$('.clip', clipsEl).forEach((e, k) => e.addEventListener('pointerenter', () => prefetch(k), { once: true }));
@@ -155,18 +176,31 @@ export function createStage({ engine, tools, chain, clips, handsMode, onEnableHa
       setTimeout(res, 200);
     });
   }
-  async function setClip(i) {
+  // soft reset: freeze the current picture, clear every edit underneath, then dissolve to the clean clip
+  async function softReset() {
+    if (loadingClip) return;
+    await holdFrame(); engine.resetAll();
+    await new Promise(r => { const off = engine.on('frame', () => { off(); r(); }); setTimeout(r, 120); });
+    xf.classList.toggle('fade', true); setTimeout(() => { xf.classList.toggle('on', false); xf.classList.toggle('fade', false); }, 700);
+  }
+  async function setClip(i, opts = {}) {
     i = (i + clips.length) % clips.length; if (i === clipIdx) return;
     if (loadingClip) { await loadingClip; if (i === clipIdx) return; }
     const c = clips[i]; const first = clipIdx < 0;
     let done; loadingClip = new Promise(r => (done = r));
     const thumb = $$('.clip', clipsEl)[i]; thumb?.classList.toggle('loading', true);
-    if (!first) await holdFrame();
+    if (!first) {
+      await holdFrame(); if (opts.reset) engine.resetAll();
+      loadPoster.src = c.poster; loadTitle.textContent = `Loading ${c.title}…`;
+      loadEl.classList.remove('out'); void loadEl.offsetWidth; loadEl.classList.add('on');
+      $$('.clip', clipsEl).forEach((e, k) => e.classList.toggle('on', k === i));
+    }
     fetched.add(c.id);   // the video element fetches it now; do not download it twice
     try { await engine.loadClip(c); clipIdx = i; if (!showcase?.active) store.set('clip', c.id); } catch (e) { console.warn(e); toast('Could not load that clip'); }
     // wait for one frame of the new clip, then reveal it
     await new Promise(r => { const off = engine.on('frame', () => { off(); r(); }); setTimeout(r, 150); });
-    xf.classList.toggle('fade', true); setTimeout(() => { xf.classList.toggle('on', false); xf.classList.toggle('fade', false); }, 520);
+    xf.classList.toggle('on', false);   // hidden beneath the loading card; the card now dissolves into the live clip
+    loadEl.classList.add('out'); loadEl.classList.remove('on'); setTimeout(() => loadEl.classList.remove('out'), 700);
     thumb?.classList.toggle('loading', false);
     $$('.clip', clipsEl).forEach((e, k) => e.classList.toggle('on', k === clipIdx));
     const cur = clips[clipIdx] || c;
@@ -176,6 +210,7 @@ export function createStage({ engine, tools, chain, clips, handsMode, onEnableHa
     if (cr) cel.append('Footage: ', h('a', { href: cr.url, target: '_blank', rel: 'noopener' }, `${cr.author} / ${cr.source}`), ` · ${cr.license}`);
     ambient.style.setProperty('--poster', `url("${cur.poster}")`); ambient.classList.add('img');
     loadingClip = null; done(); syncPlay(); syncSuggest();
+    if (first) setTimeout(warmAll, 2500);
     // then quietly warm the neighbours and this tool's favourite clip
     setTimeout(() => { prefetch(clipIdx + 1); prefetch(clipIdx - 1); const sg = clips.findIndex(x => x.id === SUGGEST[activeId]); if (sg >= 0) prefetch(sg); }, 2500);
   }
@@ -235,7 +270,7 @@ export function createStage({ engine, tools, chain, clips, handsMode, onEnableHa
   // ───────── keys
   addEventListener('keydown', e => {
     if (e.target.matches?.('input[type=text],textarea') || e.metaKey || e.ctrlKey || e.altKey) return;
-    const k = e.key; const ti = TOOL_KEYS.indexOf(k);
+    const k = e.key; const ti = TOOL_KEYS.indexOf(k.length === 1 ? k.toUpperCase() : k);
     if (ti >= 0) { const m = mods[ti]; if (m) setTool(m.id); }
     else if (k === ' ') { e.preventDefault(); togglePlay(); }
     else if (k === 'z' || k === 'Z') clearTool();
@@ -372,7 +407,7 @@ export function createStage({ engine, tools, chain, clips, handsMode, onEnableHa
   const api = {
     setTool, toast, setHands(v) { hands = v; document.body.dataset.input = v ? 'hands' : 'mouse'; noHandT = 0; },
     destroy() { destroyed = true; offs.forEach(o => o?.()); },
-    get activeId() { return activeId; }, setClip, step, showcase,
+    get activeId() { return activeId; }, setClip, step, showcase, softReset, prefetch,
   };
   if (showcase) showcase.bindStage?.(api);
   return api;

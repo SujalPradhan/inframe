@@ -419,3 +419,25 @@ body.showcase .coach,body.showcase .nudge{display:none!important}
   .coach{max-width:min(30vw,300px)}
 }
 @media (max-width:900px){.land-body{flex:none;overflow:visible;min-height:0}}
+
+/* clip loading card: the incoming clip's poster fades in over the old frame, thin shimmer, "Loading …" */
+.cliploading{position:absolute;inset:0;z-index:1;pointer-events:none;opacity:0;transition:opacity .6s var(--ease);overflow:hidden}
+.cliploading.on{opacity:1;transition:opacity .35s var(--ease)}
+.cliploading img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;filter:saturate(.9) brightness(.8)}
+.cliploading::after{content:"";position:absolute;inset:0;background:radial-gradient(ellipse at 50% 55%,rgba(0,0,0,0),rgba(0,0,0,.45))}
+.cl-card{position:absolute;z-index:1;left:50%;top:44%;transform:translate(-50%,-50%);display:flex;flex-direction:column;gap:8px;align-items:stretch;padding:10px 16px 12px;border-radius:14px;min-width:190px;text-align:center}
+.cl-card b{font-size:13px;font-weight:600;letter-spacing:-.01em;white-space:nowrap}
+.cl-bar{position:relative;display:block;height:2px;border-radius:2px;background:rgba(255,255,255,.14);overflow:hidden}
+.cl-bar::after{content:"";position:absolute;top:0;bottom:0;width:40%;border-radius:2px;background:linear-gradient(90deg,transparent,#8b8dff,#ff8ad8,transparent);animation:clShimmer 1.1s var(--ease) infinite}
+@keyframes clShimmer{from{left:-45%}to{left:105%}}
+
+/* phones: the actions bar rides on the picture (bottom-right) instead of stacking above the settings panel */
+@media (max-width:720px){
+  .hud-br{position:fixed;z-index:5;right:calc(var(--gut) + 6px);top:calc(env(safe-area-inset-top) + 58px + 100vw*9/16 - 48px);justify-content:flex-end;pointer-events:none}
+  .hud-br .actions{pointer-events:auto;padding:3px;border-radius:14px;gap:0;background:rgba(10,11,16,.55)}
+  .hud-br .ab{width:34px;height:34px;border-radius:11px}.hud-br .ab svg{width:18px;height:18px}.hud-br .sep{height:18px;margin:0 2px}
+  .hud-bottom{padding-top:8px}
+  .bottom-stack{z-index:7}.params{background:rgba(16,17,24,.98);max-height:30vh;overflow-y:auto;grid-template-columns:repeat(var(--cols2,2),minmax(0,1fr));gap:6px 14px}
+  .params .param{justify-content:space-between}.params input[type=range]{width:min(100%,110px)}
+}
+.hud-top,.hud-bottom{z-index:2}

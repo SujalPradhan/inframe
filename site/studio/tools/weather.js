@@ -54,14 +54,26 @@ void main() {
   outColor = vec4(clamp(acc, 0.0, 1.0), nd, up, 1.0);
 }`;
 
-// fog field (mask space): thickens toward the painted mask ("rolls in"), thins out fast when waved away
+// fog field (mask space): thickens toward the painted mask ("rolls in"), diffuses outward and drifts with
+// the wind so it never looks like a brush stroke, slowly thins where nothing was painted, and thins out
+// fast when waved away
 const FOG_FS = `
 uniform sampler2D uPrev, uMask;
-uniform float uUp, uDown;
+uniform float uUp, uDown, uLeak;
+uniform vec2 uTexel, uDrift;
 void main() {
-  float F = texture(uPrev, vUv).r;
-  float tgt = smoothstep(0.0, 0.9, texture(uMask, vUv).r);
+  vec2 q = vUv - uDrift;
+  vec2 o = uTexel * 3.5;
+  float F = texture(uPrev, q).r * 0.4
+          + (texture(uPrev, q + vec2(o.x, 0.0)).r + texture(uPrev, q - vec2(o.x, 0.0)).r
+          +  texture(uPrev, q + vec2(0.0, o.y)).r + texture(uPrev, q - vec2(0.0, o.y)).r) * 0.15;
+  vec2 m = uTexel * 6.0;
+  float mk = texture(uMask, vUv).r * 0.4
+           + (texture(uMask, vUv + vec2(m.x, 0.0)).r + texture(uMask, vUv - vec2(m.x, 0.0)).r
+           +  texture(uMask, vUv + vec2(0.0, m.y)).r + texture(uMask, vUv - vec2(0.0, m.y)).r) * 0.15;
+  float tgt = smoothstep(0.0, 0.9, mk);
   F += clamp(tgt - F, -uDown, uUp);
+  if (tgt < 0.05) F = max(0.0, F - uLeak);
   outColor = vec4(F, 0.0, 0.0, 1.0);
 }`;
 
@@ -198,21 +210,24 @@ void main() {
   // fog: aerial perspective. Optical thickness grows with distance (far = dense, near things poke out),
   // the density field drifts as layered noise with a little parallax, and the colour is the scene's own ambient.
   float far = 1.0 - D;
-  float dist = 0.04 + pow(far, 1.55) * 1.25;
-  dist *= 1.0 - 0.92 * smoothstep(0.52, 0.86, D);        // close things stay crisp
+  float dist = 0.03 + pow(far, 1.7) * 1.45;
+  dist *= 1.0 - 0.96 * smoothstep(0.42, 0.8, D);         // close things stay crisp
+  vec2 drift = vec2(uWindAcc * 1.5 + uTime * 0.035, uTime * 0.012) * (0.5 + far);
   vec2 fu = xform(uFM, uv);
-  float F = texture(uFog, fu).r * inside01(fu) * uFogK;
+  // domain-warped lookup: wispy, drifting edges instead of the brush outline
+  vec2 warp = vec2(fbm(p * 3.1 + drift), fbm(p * 3.1 + drift + 5.2)) - 0.5;
+  vec2 fw = fu + warp * vec2(0.12, 0.09);
+  float F = texture(uFog, fw).r * inside01(fw) * uFogK;
   float dens = uFogG * 0.85 + rain * 0.2;
-  vec2 drift = vec2(uWindAcc * 1.5 + uTime * 0.012, uTime * 0.02) * (0.5 + far);
   if (F > 0.002) {
     float n1 = fbm(p * 2.6 + drift);
     float n2 = fbm(p * 7.0 - drift * 1.7 + 3.1);
-    float bil = 0.35 + 1.15 * mix(n1, n2, 0.28) + 0.25 * (far - 0.5);
-    dens += pow(F, 1.5) * 1.9 * bil;
+    float bil = -0.15 + 1.9 * mix(n1, n2, 0.35) + 0.3 * (far - 0.5);
+    dens += pow(F, 1.3) * 2.2 * max(bil, 0.0);
   }
   float fa = 0.0;
   if (dens > 0.002) {
-    fa = clamp(1.0 - exp(-dens * dist * 2.4), 0.0, 0.93);
+    fa = clamp(1.0 - exp(-dens * dist * 2.4), 0.0, 0.86);
     vec3 amb = textureLod(uBlur, vec2(0.5), 6.0).rgb;           // overall scene ambient
     float al = luma(amb);
     vec3 skyc = mix(vec3(0.74, 0.80, 0.88), amb / max(al, 0.02), 0.45) * (0.30 + 1.05 * al);
@@ -521,7 +536,8 @@ export default {
         if (fogAny) {
           const wiping = t < fogWipeUntil;
           c.draw(c.program(FOG_FS), {
-            uPrev: fogT[0].tex, uMask: mask.tex, uUp: dt * 0.45, uDown: wiping ? dt * 1.5 : 0,
+            uPrev: fogT[0].tex, uMask: mask.tex, uUp: dt * 0.45, uDown: wiping ? dt * 1.5 : 0, uLeak: dt * 0.025,
+            uTexel: [1 / mask.w, 1 / mask.h], uDrift: [(0.006 + windE * 0.02) * dt, 0.002 * dt],
           }, fogT[1]);
           fogT.reverse();
           if (!wiping && fogWipeUntil && !mask.used(0)) { fogAny = false; fogWipeUntil = 0; fogT.forEach((x) => x.clear([0, 0, 0, 0])); }

@@ -99,8 +99,9 @@ void main() {
   vec3 col = vec3(texture(uInput, uv + off * (1.0 - uDisp)).r, texture(uInput, uv + off).g, texture(uInput, uv + off * (1.0 + uDisp)).b);
   // soft shading from the slope along a light direction: lit faces brighten, shadowed faces darken
   vec2 Ld = normalize(vec2(-0.55, 0.75));
-  float shade = clamp(dot(g, Ld) * 60.0, -0.45, 0.45);
-  col *= 1.0 + shade * 0.7;
+  float shade = tanh(dot(g, Ld) * 900.0) * 0.28;
+  col *= 1.0 + shade;
+  col += vec3(0.85, 0.93, 1.0) * max(shade, 0.0) * 0.18;
   // caustics: bright focused ridges (scaled by local brightness plus a little absolute light so dark water still glints)
   float caus = smoothstep(0.0, 1.0, clamp(-lap * 500.0 * gate, 0.0, 1.0));
   float trough = clamp(lap * 700.0 * gate, 0.0, 1.0);
@@ -182,7 +183,7 @@ export default {
     const params = [
       { id: 'force', label: 'Force', min: 0.2, max: 2.5, step: 0.05, value: 1 },
       { id: 'size', label: 'Touch size', min: 16, max: 140, step: 1, value: 52 },
-      { id: 'settle', label: 'Settle (s)', min: 1.5, max: 10, step: 0.1, value: 4 },
+      { id: 'settle', label: 'Settle (s)', min: 1.5, max: 10, step: 0.1, value: 6 },
       { id: 'refract', label: 'Refraction', min: 0.3, max: 2, step: 0.05, value: 1 },
     ];
     const P = (id) => params.find((p) => p.id === id).value;
@@ -214,8 +215,8 @@ export default {
 
     function drop(x, y, strength = 1) {
       ensure();
-      const sigma = Math.max(18, P('size') * 0.8);
-      ripples.push({ x: x * W, y: (1 - y) * H, sigma, amount: 0.05 * strength * P('force') });
+      const sigma = Math.max(10, P('size') * 0.35);
+      ripples.push({ x: x * W, y: (1 - y) * H, sigma, amount: 0.03 * strength * P('force') });
       if (ripples.length > 4) ripples.shift();
       lastRing = 1; ringPos = { x, y };
       poke(P('settle') + 2);
@@ -311,14 +312,14 @@ export default {
         let steps = Math.min(MAX_STEPS, Math.floor(acc));
         acc -= Math.floor(acc);
         if (steps < 1 && (wakeOn || ripples.length)) steps = 1;
-        const wakeSigma = Math.max(8, P('size') * 0.6);
+        const wakeSigma = Math.max(6, P('size') * 0.3);
         const F = P('force');
         const sp = clamp(amtSpeed, 0, 1.4);
         for (let i = 0; i < steps; i++) {
           const first = i === 0;
           const u = {
             uPrev: sim[0].tex, uTexel: [1 / SIM_W, 1 / SIM_H], uDamp: damp, uCalm: calm, uC2: C2,
-            uSeg: seg, uWake: [wakeSigma, first && wakeOn ? 0.0016 * F * sp : 0, first && wakeOn ? 0.00055 * F * sp : 0, first && wakeOn ? 1 : 0],
+            uSeg: seg, uWake: [wakeSigma, first && wakeOn ? 0.0004 * F * sp : 0, first && wakeOn ? 0.0009 * F * sp : 0, first && wakeOn ? 1 : 0],
             uDir: dir,
             uRip0: first && rip0 ? [rip0.x, rip0.y, rip0.sigma, rip0.amount] : [0, 0, 1, 0],
             uRip1: first && rip1 ? [rip1.x, rip1.y, rip1.sigma, rip1.amount] : [0, 0, 1, 0],
@@ -334,7 +335,7 @@ export default {
         fade = clamp(left / 1.0, 0, 1);
         c.draw(c.program(SURF_FS), {
           uInput: c.input, uSim: sim[0].tex, uTexel: [1 / SIM_W, 1 / SIM_H],
-          uRefr: 20 * P('refract'), uDisp: 0.02, uFade: fade,
+          uRefr: 40 * P('refract'), uDisp: 0.02, uFade: fade,
         });
       },
       overlay(c) {

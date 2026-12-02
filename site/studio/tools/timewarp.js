@@ -88,11 +88,21 @@ void main() {
       vec2 hu = xform(HM, vUv);
       vec3 d = historyAt(hu, ago).rgb;
       vec3 rc = hsv2rgb(vec3(uHue[i], 0.75, 1.0));
-      // the effect is the hero: delayed areas get a gentle film look (cooler, a touch desaturated, soft contrast, grain)
+      // delayed areas read as old film: warm faded sepia, lifted blacks, a soft vignette inside the region, grain
+      float vin = 0.0;
+      for (int k = 0; k < 8; k++) {
+        float a = float(k) * 0.7853982;
+        vec2 su = xform(M, vUv + vec2(cos(a) * 34.0 / 960.0, sin(a) * 34.0 / 540.0));
+        vec4 sm = texture(uMask, su);
+        vin += (i == 0 ? sm.r : i == 1 ? sm.g : i == 2 ? sm.b : sm.a) * inside01(su);
+      }
+      vin = smoothstep(0.25, 1.0, vin / 8.0);
       float dl = luma(d);
-      vec3 film = mix(vec3(dl), d, 0.62) * vec3(0.96, 1.0, 1.05);
-      film = (film - 0.5) * 0.94 + 0.5 - 0.012;
-      film += (hash12(floor(vUv * vec2(960.0, 540.0)) + fract(uTime * 5.7) * 91.0) - 0.5) * 0.035;
+      vec3 film = mix(d, vec3(dl) * vec3(1.1, 0.96, 0.76), 0.62);
+      film = film * 0.88 + vec3(0.055, 0.045, 0.03);
+      film *= mix(0.82, 1.0, vin);
+      float gr = hash12(floor(vUv * vec2(960.0, 540.0)) + floor(uTime * 24.0) * 7.13) - 0.5;
+      film += gr * 0.07 * (0.4 + dl);
       d = mix(d, film, uFilm);
       float fw = max(fwidth(raw), 1e-4);
       float edgeLine = (1.0 - smoothstep(0.0, 1.5 * fw, abs(raw - 0.45))) * step(0.03, raw);
@@ -204,7 +214,7 @@ export default {
       { id: 'size', label: 'Brush', min: 20, max: 260, step: 1, value: 100 },
       { id: 'echo', label: 'Echo trails', min: 0, max: 1, step: 0.01, value: 0 },
       { id: 'trail', label: 'Trail (s)', min: 0.3, max: 1.8, step: 0.05, value: 1.0 },
-      { id: 'film', label: 'Film look', min: 0, max: 1, step: 0.01, value: 0.4 },
+      { id: 'film', label: 'Film look', min: 0, max: 1, step: 0.01, value: 0.8 },
     ];
     const P = (id) => params.find((p) => p.id === id).value;
     const set = (id, v) => { const p = params.find((x) => x.id === id); p.value = clamp(v, p.min, p.max); };

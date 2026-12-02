@@ -8,21 +8,54 @@
 const LENS_FS = `
 #include common
 uniform sampler2D uInput;
+uniform sampler2D uDepth;
 uniform vec2 uC;          // lens centre, video px, GL y-up
 uniform float uR;         // current radius, video px
 uniform float uAlpha;     // 0..1
 uniform float uZoom;
-uniform float uEnhance;   // 0..1
+uniform float uEnh;       // enhance strength after the sweep
+uniform float uEnhPrev;   // enhance strength ahead of the sweep line
+uniform float uScan;      // 0..1 sweep progress (1 = finished)
 uniform vec2 uVel;        // lens velocity, video px per second (y-up)
-uniform float uTime;
-vec3 tap(vec2 q) { return texture(uInput, q / vec2(960.0, 540.0)).rgb; }
+uniform float uMode;      // 0 = write the full frame (video res), 1 = overlay on screen at canvas res
+uniform vec2 uSrcSize;    // source texture size in px
+const vec2 SZ = vec2(960.0, 540.0);
+vec3 tap(vec2 q) { return texture(uInput, q / SZ).rgb; }
+// Catmull-Rom bicubic through 9 bilinear fetches: crisp magnification instead of blocky or mushy bilinear
+vec3 cubic(vec2 q) {
+  vec2 tp = q;                                   // q is in source px
+  vec2 pos = floor(tp - 0.5) + 0.5;
+  vec2 f = tp - pos;
+  vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+  vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+  vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+  vec2 w3 = f * f * (-0.5 + 0.5 * f);
+  vec2 w12 = w1 + w2;
+  vec2 o12 = w2 / max(w12, vec2(1e-4));
+  vec2 t0 = pos - 1.0, t3 = pos + 2.0, t12 = pos + o12;
+  vec3 r = vec3(0.0);
+  r += tap(vec2(t0.x, t0.y)) * (w0.x * w0.y);
+  r += tap(vec2(t12.x, t0.y)) * (w12.x * w0.y);
+  r += tap(vec2(t3.x, t0.y)) * (w3.x * w0.y);
+  r += tap(vec2(t0.x, t12.y)) * (w0.x * w12.y);
+  r += tap(vec2(t12.x, t12.y)) * (w12.x * w12.y);
+  r += tap(vec2(t3.x, t12.y)) * (w3.x * w12.y);
+  r += tap(vec2(t0.x, t3.y)) * (w0.x * w3.y);
+  r += tap(vec2(t12.x, t3.y)) * (w12.x * w3.y);
+  r += tap(vec2(t3.x, t3.y)) * (w3.x * w3.y);
+  return clamp(r, 0.0, 1.0);
+}
+float dep(vec2 q) { return texture(uDepth, q / SZ).r; }
 void main() {
-  vec2 px = vUv * vec2(960.0, 540.0);
+  vec2 px = vUv * SZ;
+  float pxs = SZ.x / uSrcSize.x;                  // video px per output px (1 at video res, < 1 on screen)
+  float aa = max(pxs, 0.3);
   vec3 src = texture(uInput, vUv).rgb;
   vec3 col = src;
   float R = max(uR, 1.0);
   vec2 d = px - uC;
   float dist = length(d);
+  if (uMode > 0.5 && dist > R * 1.6) discard;
   float rr = dist / R;
   vec2 nd = d / max(dist, 1e-3);
 
@@ -34,31 +67,50 @@ void main() {
   col *= 1.0 - clamp(shadow + tight, 0.0, 0.7);
 
   if (rr < 1.05) {
-    // glass: magnified in the middle, relaxing back to 1x at the rim like a thick dome
-    float rim = pow(smoothstep(0.7, 1.0, rr), 1.7);
-    float k = mix(1.0 / uZoom, 1.0, rim);
-    float ca = 0.01 + 0.04 * rim;                      // dispersion grows toward the edge
-    vec2 q = uC + d * k;
-    vec2 qr = uC + d * k * (1.0 - ca);
-    vec2 qb = uC + d * k * (1.0 + ca);
-    // sharpening works on the magnified footprint
-    float rad = 1.1;
-    vec2 e1 = vec2(rad, 0.0), e2 = vec2(0.0, rad);
-    vec3 c = vec3(tap(qr).r, tap(q).g, tap(qb).b);
-    vec3 blur = 0.25 * (tap(q + e1) + tap(q - e1) + tap(q + e2) + tap(q - e2));
-    vec3 blur2 = 0.25 * (tap(q + e1 + e2) + tap(q - e1 - e2) + tap(q + e1 - e2) + tap(q - e1 + e2));
-    blur = 0.6 * blur + 0.4 * blur2;
-    float amt = 0.55 + 1.15 * uEnhance;
-    vec3 lc = c + (c - blur) * amt;
+    // flat magnification across the whole interior (what you see is exactly zoom x what is under it),
+    // with only a thin refracting bevel at the rim
+    float rim = pow(smoothstep(0.88, 1.0, rr), 1.4);
+    float k = mix(1.0 / uZoom, mix(1.0 / uZoom, 1.0, 0.4), rim);
+    float scan = clamp(uScan, 0.0, 1.0);
+    vec2 sdir = normalize(vec2(1.0, 0.35));
+    float sl = dot(d / R, sdir);
+    float sx = mix(-1.25, 1.25, scan);
+    float mk = scan >= 1.0 ? 1.0 : 1.0 - smoothstep(-0.05, 0.05, sl - sx);   // 1 behind the sweep line
+    float enh = mix(uEnhPrev, uEnh, mk);
+
+    vec2 q = uC + d * k;                          // video px, y-up (same space as vUv * SZ)
+    // depth-aware chromatic edge: stronger at the bevel and over near objects / depth discontinuities
+    float dc = dep(q);
+    float dg = abs(dep(q + vec2(2.5, 0.0)) - dep(q - vec2(2.5, 0.0))) + abs(dep(q + vec2(0.0, 2.5)) - dep(q - vec2(0.0, 2.5)));
+    float ca = (0.002 + 0.012 * rim) * (0.6 + 0.9 * dc) + min(dg, 0.3) * 0.05 * enh;
+
+    vec2 qw = q;
+
+    vec3 c = cubic(qw);
+    if (ca > 0.012) {
+      vec2 dr = d * k * ca, db = -d * k * ca;
+      c = vec3(cubic(qw - dr).r, c.g, cubic(qw - db).b);
+    }
+    // unsharp mask measured in SOURCE pixels so it sharpens real detail at any zoom, with halo limiter
+    float r1 = 1.0, r2 = 3.5;
+    vec3 t1 = tap(qw + vec2(r1, 0.0)), t2 = tap(qw - vec2(r1, 0.0)), t3 = tap(qw + vec2(0.0, r1)), t4 = tap(qw - vec2(0.0, r1));
+    vec3 t5 = tap(qw + vec2(r1, r1) * 0.7), t6 = tap(qw - vec2(r1, r1) * 0.7), t7 = tap(qw + vec2(r1, -r1) * 0.7), t8 = tap(qw + vec2(-r1, r1) * 0.7);
+    vec3 blur = (t1 + t2 + t3 + t4) * 0.15 + (t5 + t6 + t7 + t8) * 0.1;
+    vec3 big = 0.25 * (tap(qw + vec2(r2, 0.0)) + tap(qw - vec2(r2, 0.0)) + tap(qw + vec2(0.0, r2)) + tap(qw - vec2(0.0, r2)));
+    vec3 lo = min(min(min(t1, t2), min(t3, t4)), tap(qw));
+    vec3 hi = max(max(max(t1, t2), max(t3, t4)), tap(qw));
+    float amt = 0.3 + 0.95 * enh;
+    vec3 lc = c + (c - blur) * amt + (c - big) * 0.12 * enh;
+    float lim = 0.03 + 0.05 * (1.0 - enh);
+    lc = clamp(lc, lo - lim, hi + lim);
     lc = clamp(lc, 0.0, 1.0);
     // enhance: slight contrast + vibrance
-    float cn = 1.0 + 0.16 * uEnhance;
-    lc = (lc - 0.5) * cn + 0.5 + 0.015 * uEnhance;
+    lc = (lc - 0.5) * (1.0 + 0.06 * enh) + 0.5;
     float l = luma(lc);
-    lc = mix(vec3(l), lc, 1.0 + 0.12 * uEnhance);
+    lc = mix(vec3(l), lc, 1.0 + 0.1 * enh);
     // glass tint + vignette
-    lc *= vec3(0.985, 1.0, 1.015);
-    lc *= 1.03 - 0.34 * smoothstep(0.5, 1.0, rr) - 0.18 * smoothstep(0.88, 1.0, rr);
+    lc *= vec3(0.99, 1.0, 1.01);
+    lc *= 1.02 - 0.22 * smoothstep(0.62, 1.0, rr) - 0.16 * smoothstep(0.9, 1.0, rr);
     // bevel / rim lighting
     vec2 Ld = normalize(vec2(-0.55, 0.83));
     float ld = dot(nd, Ld);
@@ -66,22 +118,29 @@ void main() {
     lc += vec3(1.0, 0.98, 0.95) * band * pow(max(ld, 0.0), 2.5) * 0.5;
     lc += vec3(0.6, 0.8, 1.0) * band * pow(max(-ld, 0.0), 3.0) * 0.16;
     lc *= 1.0 - band * 0.18 * (1.0 - max(ld, 0.0));
-    // inner glow where the dome catches the sky
-    lc += vec3(0.8, 0.9, 1.0) * smoothstep(0.55, 1.0, rr) * 0.035;
+    lc += vec3(0.8, 0.9, 1.0) * smoothstep(0.55, 1.0, rr) * 0.03;
     // specular highlights: crescent along the top-left rim + a small window blob that lags the motion
     float arc = pow(max(ld, 0.0), 7.0) * (1.0 - smoothstep(0.0, 0.05, abs(rr - 0.875)));
-    lc += vec3(1.0) * arc * 0.55;
+    lc += vec3(1.0) * arc * 0.5;
     vec2 hb = uC + vec2(-0.42, 0.44) * R - uVel * 0.012;
     vec2 hq = (px - hb) / R;
     hq = vec2(hq.x * 1.0 + hq.y * 0.45, hq.y * 1.9);
-    lc += vec3(1.0) * (1.0 - smoothstep(0.0, 0.1, length(hq))) * 0.32;
+    lc += vec3(1.0) * (1.0 - smoothstep(0.0, 0.1, length(hq))) * 0.22;
     vec2 hb2 = uC + vec2(0.36, -0.5) * R;
-    lc += vec3(1.0) * (1.0 - smoothstep(0.0, 0.05, length((px - hb2) / R * vec2(1.0, 2.2)))) * 0.14;
+    lc += vec3(1.0) * (1.0 - smoothstep(0.0, 0.05, length((px - hb2) / R * vec2(1.0, 2.2)))) * 0.1;
+    // enhance sweep: a bright scanning line with a faint trailing wash
+    if (scan < 1.0) {
+      float dl = sl - sx;
+      float line = exp(-dl * dl / 0.0018);
+      float wash = exp(-max(-dl, 0.0) * 5.0) * step(dl, 0.0) * 0.12;
+      float fade = sin(scan * 3.14159);
+      lc += vec3(0.55, 0.9, 1.0) * (line * 0.9 + wash) * fade;
+    }
     // thin outline
     float edgePx = abs(dist - R);
-    lc = mix(lc, vec3(0.04, 0.05, 0.07), (1.0 - smoothstep(0.0, 1.6, edgePx - 0.4)) * 0.55);
-    lc += vec3(1.0) * (1.0 - smoothstep(0.0, 1.2, abs(dist - R + 2.2))) * 0.3 * (0.4 + 0.6 * max(ld, 0.0));
-    float cover = 1.0 - smoothstep(R - 1.2, R + 0.8, dist);
+    lc = mix(lc, vec3(0.04, 0.05, 0.07), (1.0 - smoothstep(0.0, 1.4 * aa, edgePx - 0.3)) * 0.55);
+    lc += vec3(1.0) * (1.0 - smoothstep(0.0, 1.1 * aa, abs(dist - R + 2.2))) * 0.3 * (0.4 + 0.6 * max(ld, 0.0));
+    float cover = 1.0 - smoothstep(R - aa, R + aa * 0.6, dist);
     col = mix(col, lc, cover * uAlpha);
   }
   outColor = vec4(col, 1.0);
@@ -170,7 +229,7 @@ export default {
   create(engine, ctx) {
     const W = engine.size.w, H = engine.size.h;
     const params = [
-      { id: 'zoom', label: 'Zoom', min: 1.5, max: 6, step: 0.05, value: 2.6 },
+      { id: 'zoom', label: 'Zoom', min: 1.5, max: 5, step: 0.05, value: 2.4 },
       { id: 'size', label: 'Size', min: 70, max: 230, step: 1, value: 128 },
       { id: 'enhance', label: 'Enhance', min: 0, max: 1, step: 1, value: 1 },
     ];
@@ -180,18 +239,25 @@ export default {
     let held = false, twohand = false, wheelUntil = 0;
     let alpha = 0, appear = 0;
     let pos = [0.5, 0.5], target = [0.5, 0.5], vel = [0, 0];
-    let zoomSm = P('zoom'), enhSm = P('enhance'), zoomAtStart = 2.6;
+    let zoomSm = P('zoom'), zoomAtStart = 2.6;
+    let scan = 1, enhPrev = 1, savedIn = null, savedOut = null, savedFrame = -1, lastVel = [0, 0];
+    let savedU = null;
     let lastT = 0, pulse = 0, gauge = 0.5, gaugeKnown = false;
     let depthT = null;   // 1x1 float target holding the depth under the lens, read back never; used by the overlay shader
 
     const inst = {
       params,
-      setParam(id, v) { const p = params.find((x) => x.id === id); if (p) p.value = v; },
+      setParam(id, v) {
+        const p = params.find((x) => x.id === id);
+        if (!p) return;
+        if (id === 'enhance' && v !== p.value) { enhPrev = p.value; scan = 0; }
+        p.value = v;
+      },
       activate() {},
       deactivate() { held = false; twohand = false; },
       onPointer(ev) {
         if (ev.type === 'down') {
-          if (alpha < 0.05) { pos = [ev.x, ev.y]; vel = [0, 0]; }   // recall right at the hand
+          if (alpha < 0.05) { pos = [ev.x, ev.y]; vel = [0, 0]; enhPrev = 0; scan = 0; }   // recall right at the hand, with an enhance sweep
           target = [ev.x, ev.y];
           held = true; pulse = 1;
         } else if (ev.type === 'move' && held) target = [ev.x, ev.y];
@@ -236,17 +302,24 @@ export default {
         vel = [vel[0] + (vx - vel[0]) * 0.25, vel[1] + (vy - vel[1]) * 0.25];
         pos = [nx, ny];
         zoomSm += (P('zoom') - zoomSm) * (1 - Math.exp(-dt * 12));
-        enhSm += (P('enhance') - enhSm) * (1 - Math.exp(-dt * 10));
-        const s = 0.72 + 0.28 * ease(clamp(appear, 0, 1)) + 0.04 * Math.sin(clamp(appear, 0, 1) * Math.PI) * 0;
-        c.draw(c.program(LENS_FS), {
-          uInput: c.input, uC: [pos[0] * W, (1 - pos[1]) * H], uR: P('size') * s, uAlpha: ease(clamp(alpha, 0, 1)),
-          uZoom: zoomSm, uEnhance: enhSm, uVel: vel, uTime: c.time,
-        });
+        scan = Math.min(1, scan + dt / 0.85);
+        const s = 0.72 + 0.28 * ease(clamp(appear, 0, 1));
+        const lensU = {
+          uC: [pos[0] * W, (1 - pos[1]) * H], uR: P('size') * s, uAlpha: ease(clamp(alpha, 0, 1)),
+          uZoom: zoomSm, uEnh: P('enhance'), uEnhPrev: enhPrev, uScan: scan, uVel: vel, uMode: 0, uSrcSize: [W, H],
+        };
+        c.draw(c.program(LENS_FS), { uInput: c.input, ...lensU });
+        savedIn = c.input; savedOut = c.output.tex; savedFrame = c.frameId; savedU = lensU;
       },
       overlay(c) {
         pulse = Math.max(0, pulse - c.dt * 2.5);
         const R = P('size');
         const a = ease(clamp(alpha, 0, 1));
+        if (alpha > 0.01 && savedU && savedIn && c.input === savedOut && c.size) {
+          // redraw the glass at full canvas resolution on top of the video-res pass: bicubic detail stays
+          // crisp on hi-dpi screens instead of being bilinear-stretched from 960x540
+          c.draw(c.program(LENS_FS), { uInput: savedIn, ...savedU, uMode: 1, uSrcSize: [c.output.w, c.output.h] }, c.output, { blend: 'none' });
+        }
         if (alpha > 0.01) {
           // depth under the lens centre: sampled on the GPU in the gauge shader, so smooth it on the CPU
           // with a coarse estimate of motion only (the shader reads the real texture)

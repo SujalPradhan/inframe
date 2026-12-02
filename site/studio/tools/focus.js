@@ -3,17 +3,31 @@
 // up and eased entirely on the GPU: a 1x1 render target samples the depth under the hand and eases to it,
 // and every later pass reads that texel (no readbacks). Param "miniature" = tilt-shift with juicy colours.
 
+// half-res colour + depth (half float). A texel on a silhouette does not average the two sides: it keeps
+// the MOST out-of-focus layer (the in-focus side is drawn from the full-res frame anyway), so the blur
+// never smears in-focus colours into the bokeh around them and its depth is never a mid value.
 const DOWN_FS = `
 uniform sampler2D uInput, uDepth;
+__COC__
 void main() {
+  float f = texelFetch(uFocus, ivec2(0), 0).r;
   vec2 t = 0.5 / vec2(960.0, 540.0);
-  vec3 c = vec3(0.0); float d = 0.0;
+  vec3 cs[4]; float ds[4];
+  float best = -1.0, dRef = 0.0;
   for (int i = 0; i < 4; i++) {
     vec2 o = vec2(i & 1, i >> 1) * 2.0 - 1.0;
-    c += texture(uInput, vUv + o * t * 1.0).rgb;
-    d += texture(uDepth, vUv + o * t * 1.0).r;
+    vec2 uv = vUv + o * t;
+    cs[i] = textureLod(uInput, uv, 0.0).rgb;
+    ds[i] = textureLod(uDepth, uv, 0.0).r;
+    float k = cocAt(ds[i], uv, f);
+    if (k > best + 0.05) { best = k; dRef = ds[i]; }
   }
-  outColor = vec4(c * 0.25, d * 0.25);
+  vec3 c = vec3(0.0); float d = 0.0, n = 0.0;
+  for (int i = 0; i < 4; i++) {
+    float w = 1.0 - step(0.04, abs(ds[i] - dRef));
+    c += cs[i] * w; d += ds[i] * w; n += w;
+  }
+  outColor = vec4(c / n, d / n);
 }`;
 
 // 1x1: sample the depth under the pointer (medoid of 9 taps = robust at edges) and ease towards it
@@ -56,6 +70,8 @@ float cocAt(float d, vec2 uv, float f) {
   return uAp * mix(cd, ct, uMini);
 }`;
 
+const DOWN_SRC = DOWN_FS.replace('__COC__', COC_GLSL);
+
 const BLUR_FS = `
 #include common
 uniform sampler2D uSrc;
@@ -63,7 +79,6 @@ uniform float uR, uHex;
 uniform int uN;   // taps: 40 high, 24 low
 ${COC_GLSL}
 const int N = 40;
-float ign(vec2 p) { return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715)))); }
 void main() {
   float f = texture(uFocus, vec2(0.5)).r;
   vec2 texel = 1.0 / vec2(480.0, 270.0);
@@ -71,7 +86,10 @@ void main() {
   float coc0 = min(cocAt(c0.a, vUv, f), uR);
   float w0 = 1.0 / (1.0 + coc0 * coc0 * 0.08);
   vec3 acc = c0.rgb * w0; float wsum = w0, cnt = 0.0;
-  float ang0 = ign(gl_FragCoord.xy) * 6.2831853;
+  // a 2x2 rotation pattern instead of per-pixel noise: the depth-aware 2x2 upsample averages it away
+  // (per-pixel random rotation left a speckle at 8 bits, worst on the edge of the in-focus subject)
+  ivec2 ip = ivec2(gl_FragCoord.xy) & 1;
+  float ang0 = float(ip.x + 2 * ip.y) * 0.3926991;
   for (int i = 0; i < N; i++) {
     if (i >= uN) break;
     float r = sqrt((float(i) + 0.5) / float(uN));
@@ -89,22 +107,39 @@ void main() {
     float inc = clamp((cs - dist) * 0.8 + 0.5, 0.0, 1.0);
     float w = inc / (1.0 + cs * cs * 0.08);
     w *= 1.0 + 3.0 * smoothstep(0.78, 1.0, luma(s.rgb)) * step(1.5, cs);   // bokeh highlights
-    acc += s.rgb * w; wsum += w; cnt += inc;
+    acc += s.rgb * w; wsum += w;
+    // near-field: only out-of-focus things IN FRONT of the centre may spill over it
+    cnt += inc * step(c0.a + 0.03, s.a) * step(1.0, cs);
   }
-  float a = max(smoothstep(0.35, 1.6, coc0), smoothstep(0.4, 5.0, cnt));
+  float a = max(smoothstep(0.35, 1.6, coc0), smoothstep(0.6, 5.0, cnt));
   outColor = vec4(acc / wsum, a);
 }`;
 
 const COMPOSITE_FS = `
 #include common
-uniform sampler2D uInput, uBlur;
+uniform sampler2D uInput, uBlur, uHalf, uDepth;
 uniform float uFade, uTime;
 uniform float uPeak;      // 0..1 focus-peaking flash after a rack
 ${COC_GLSL}
 void main() {
   vec3 sharp = texture(uInput, vUv).rgb;
-  vec4 b = texture(uBlur, vUv);
-  float a = smoothstep(0.0, 0.75, b.a);
+  // depth-aware (joint bilateral) upsample of the half-res blur: only half-res texels at this pixel's own
+  // depth contribute, so the in-focus subject never picks up the background's bokeh (and vice versa)
+  float d = texture(uDepth, vUv).r;
+  vec2 hp = vUv * vec2(480.0, 270.0) - 0.5;
+  vec2 f0 = floor(hp), fr = hp - f0;
+  vec4 b = vec4(0.0); float ws = 0.0;
+  for (int j = 0; j < 2; j++) for (int i = 0; i < 2; i++) {
+    ivec2 q = clamp(ivec2(f0) + ivec2(i, j), ivec2(0), ivec2(479, 269));
+    float bw = (i == 0 ? 1.0 - fr.x : fr.x) * (j == 0 ? 1.0 - fr.y : fr.y);
+    float dd = texelFetch(uHalf, q, 0).a - d;
+    float w = bw * (exp(-dd * dd * 1800.0) + 1e-3);
+    b += texelFetch(uBlur, q, 0) * w; ws += w;
+  }
+  b /= ws;
+  float f = texelFetch(uFocus, ivec2(0), 0).r;
+  // blend: this pixel's own (full-res) circle of confusion, or a nearer blurred object spilling over it
+  float a = max(smoothstep(0.35, 1.6, cocAt(d, vUv, f)), smoothstep(0.0, 0.75, b.a));
   vec3 col = mix(sharp, b.rgb, a);
   if (uMini > 0.001) {
     float l = luma(col);
@@ -218,8 +253,8 @@ export default {
     function ensure() {
       if (T) return;
       T = {
-        half: ctx.target(W / 2, H / 2, { format: 'rgba8', filter: 'linear' }),
-        blur: ctx.target(W / 2, H / 2, { format: 'rgba8', filter: 'linear' }),
+        half: ctx.target(W / 2, H / 2, { format: 'rgba16f', filter: 'linear' }),
+        blur: ctx.target(W / 2, H / 2, { format: 'rgba16f', filter: 'linear' }),
         f: [ctx.target(1, 1, { format: 'r16f', filter: 'nearest' }), ctx.target(1, 1, { format: 'r16f', filter: 'nearest' })],
       };
       T.f.forEach((t) => t.clear([0.5, 0, 0, 1]));
@@ -276,12 +311,12 @@ export default {
 
         // 2) half-res colour + depth, 3) gather blur, 4) composite
         const ap = P('aperture');
-        c.draw(c.program(DOWN_FS), { uInput: c.input, uDepth: engine.tex.depth }, T.half);
         const R = Math.min(11, 0.6 * 22 * ap * 1.0 + 1.5);
         const shared = { uFocus: T.f[0].tex, uAp: ap, uMini: mini, uFy: fy };
+        c.draw(c.program(DOWN_SRC), { ...shared, uInput: c.input, uDepth: engine.tex.depth }, T.half);
         c.draw(c.program(BLUR_FS), { ...shared, uSrc: T.half.tex, uR: R, uHex: 0.85, uN: engine.quality === 'low' ? 24 : 40 }, T.blur);
         c.draw(c.program(COMPOSITE_FS), {
-          ...shared, uInput: c.input, uBlur: T.blur.tex, uFade: fade, uPeak: peak,
+          ...shared, uInput: c.input, uBlur: T.blur.tex, uHalf: T.half.tex, uDepth: engine.tex.depth, uFade: fade, uPeak: peak,
         });
       },
       overlay(c) {

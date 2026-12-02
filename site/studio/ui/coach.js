@@ -15,7 +15,7 @@ const MOUSE = {
   clone: [['pinch-drag', 'Drag something to pull a live copy out'], ['two-hand', 'Scroll to change the pick-up size'], ['palm', 'Press Z to clear the copies']],
   focus: [['point', 'Hover over something to rack focus onto it'], ['pinch-drag', 'Click to lock focus; scroll for more blur'], ['two-hand', 'Shift-drag sideways for more blur']],
   grade: [['two-hand', 'Shift-drag up or down to turn the clock'], ['pinch-drag', 'Or drag sideways'], ['roll', 'Scroll to fine-tune'], ['palm', 'Press Z to go back to day']],
-  lens: [['pinch-drag', 'Drag to hold the loupe; let go and it fades'], ['two-hand', 'Scroll to zoom 1.5x to 6x'], ['palm', 'Click again to recall it at the cursor']],
+  lens: [['pinch-drag', 'Drag to hold the loupe; let go and it fades'], ['two-hand', 'Scroll to zoom 1.5x to 3x'], ['palm', 'Click again to recall it at the cursor']],
   light: [['palm', 'Move the mouse to shine the lamp; scroll to lift it'], ['pinch-drag', 'Click to drop a light (up to 6); drag one to move it'], ['roll', 'Shift-scroll to change the colour'], ['palm', 'Press Z to clear the lights']],
   liquify: [['palm', 'Move the mouse quickly to stir the water'], ['pinch-drag', 'Click to drop a ripple; hold to keep dripping'], ['palm', 'Press Z to calm the water']],
   neon: [['pinch-drag', 'Drag to draw neon on the walls'], ['roll', 'Every new stroke gets a new colour'], ['two-hand', 'Shift-drag to sweep-erase'], ['palm', 'Press Z to power it all down']],

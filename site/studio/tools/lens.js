@@ -1,5 +1,5 @@
 // Lens — a glass loupe you hold in the air. Pinch to pick it up at your hand, spread two hands (or
-// scroll) to change the zoom from 1.5x to 4x, let go and it fades; pinch again and it comes back right
+// scroll) to change the zoom from 1.5x to 3x, let go and it fades; pinch again and it comes back right
 // at your hand. It magnifies the CURRENT pass-chain input (so it also magnifies whatever the tools
 // before it did) with contrast-adaptive sharpening, an optional "Enhance" (stronger sharpening + contrast), refracting glass edge
 // with a touch of dispersion, vignette, specular glints and a soft drop shadow. A tiny ring beside the
@@ -225,7 +225,7 @@ export default {
   create(engine, ctx) {
     const W = engine.size.w, H = engine.size.h;
     const params = [
-      { id: 'zoom', label: 'Zoom', min: 1.5, max: 4, step: 0.05, value: 2 },
+      { id: 'zoom', label: 'Zoom', min: 1.5, max: 3, step: 0.05, value: 2 },
       { id: 'size', label: 'Size', min: 70, max: 230, step: 1, value: 128 },
       { id: 'enhance', label: 'Enhance', min: 0, max: 1, step: 1, value: 1 },
     ];

@@ -3,7 +3,7 @@
 // give warm low-angle side light at golden hour; at night lamps and windows bloom and shadows go cool blue.
 // Gestures: two hands rotate (or pinch-drag horizontally / wheel / wrist roll) to turn the clock.
 
-const DEPTH_GLSL = `
+const DEPTH_GLSL_NOSKY = `
 float smoothDepth(vec2 uv) {
   vec2 px = 1.0 / vec2(960.0, 540.0);
   float d = texture(uDepth, uv).r * 0.2;
@@ -22,16 +22,98 @@ float minDepth(vec2 uv) {
   }
   return d;
 }
-float skyMask(float d, float lum, vec3 c, vec2 uv) {
+`;
+const SKY_GLSL = `
+// colour test: bright and either low-saturation (overcast, haze), blue, or a soft warm gradient
+float skyColour(vec3 c) {
+  float lum = luma(c);
+  float sat = max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b));
+  float bright = smoothstep(0.32, 0.52, max(lum, c.b * 0.9));
+  float blueish = smoothstep(0.0, 0.08, c.b - max(c.r * 0.9, c.g * 0.8)) * smoothstep(0.25, 0.45, c.b);
+  float lowSat = 1.0 - smoothstep(0.22, 0.5, sat);
+  return bright * max(lowSat, blueish);
+}
+// final sky matte: top-connected reachability (uSky, low res) x this pixel's own colour, with the
+// semi-transparent edge pixels of branches / roofs resolved by brightness so no bright halo is left
+float skyFinal(vec2 uv, vec3 c) {
+  vec2 px = 1.0 / vec2(960.0, 540.0);
+  float r = texture(uSky, uv).r;
+  float rd = r;
+  for (int i = 0; i < 8; i++) {
+    float a = float(i) * 0.785398;
+    rd = max(rd, texture(uSky, uv + vec2(cos(a), sin(a)) * px * 4.0).r);
+  }
+  float l = luma(c);
+  float ml = l;
+  for (int i = 0; i < 8; i++) {
+    float a = float(i) * 0.785398 + 0.4;
+    ml = max(ml, luma(texture(uInput, uv + vec2(cos(a), sin(a)) * px * 3.0).rgb));
+  }
+  float core = r * skyColour(c);
+  float edge = rd * smoothstep(0.62, 0.95, l / max(ml, 0.05)) * smoothstep(0.1, 0.3, ml);
+  return max(core, edge * 0.9) * smoothstep(0.35, 0.65, rd);
+}`;
+const DEPTH_GLSL = DEPTH_GLSL_NOSKY + SKY_GLSL;
+
+// ---- sky likelihood at half res: far + sky colour + smooth (low texture energy)
+const SKYLIKE_FS = `
+#include common
+uniform sampler2D uInput, uDepth, uSky;
+${DEPTH_GLSL}
+void main() {
+  vec2 px = 3.0 / vec2(960.0, 540.0);
+  vec3 c = texture(uInput, vUv).rgb;
+  float l = luma(c);
+  float lx = luma(texture(uInput, vUv + vec2(px.x, 0.0)).rgb) - luma(texture(uInput, vUv - vec2(px.x, 0.0)).rgb);
+  float ly = luma(texture(uInput, vUv + vec2(0.0, px.y)).rgb) - luma(texture(uInput, vUv - vec2(0.0, px.y)).rgb);
+  float g = abs(lx) + abs(ly);
+  float smooth_ = 1.0 - smoothstep(0.13, 0.40, g);
+  float d = minDepth(vUv);
   float far = 1.0 - smoothstep(0.10, 0.26, d);
-  float top = 1.0 - smoothstep(0.50, 0.95, 1.0 - uv.y);
-  float bright = smoothstep(0.20, 0.40, max(lum, c.b * 0.95));
-  return far * top * bright;
+  float s = far * skyColour(c) * smooth_ * (1.0 - smoothstep(0.40, 0.62, 1.0 - vUv.y));
+  outColor = vec4(smoothstep(0.3, 0.7, s), 0.0, 0.0, 1.0);
+}`;
+// close thin vertical gaps (wires, twigs) so they do not cut off the sky below them
+const SKYCLOSE_FS = `
+uniform sampler2D uSrc;
+uniform vec2 uTexel;
+void main() {
+  float s = texture(uSrc, vUv).r;
+  float a = texture(uSrc, vUv + vec2(0.0, 2.0 * uTexel.y)).r;
+  float b = texture(uSrc, vUv - vec2(0.0, 2.0 * uTexel.y)).r;
+  float a1 = texture(uSrc, vUv + vec2(0.0, 1.0 * uTexel.y)).r;
+  float b1 = texture(uSrc, vUv - vec2(0.0, 1.0 * uTexel.y)).r;
+  float u = max(s, max(min(a, b), min(a1, b1)));
+  float seed = vUv.y > 1.0 - 1.5 * uTexel.y ? u : 0.0;
+  outColor = vec4(seed, u, 0.0, 1.0);
+}`;
+// flood the reach from the top edge through sky-like pixels: r = reach, g = sky-likeness; a few strided rounds
+// let it flow around thin branches and wires while thick trunks and canopies still stop it
+const SKYFLOOD_FS = `
+uniform sampler2D uSrc;
+uniform vec2 uStep;
+uniform float uLong;
+void main() {
+  vec2 me = texture(uSrc, vUv).rg;
+  float m = me.x;
+  for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) {
+    if (i == 0 && j == 0) continue;
+    vec2 q = vUv + vec2(float(i), float(j)) * uStep;
+    float o = q.y > 1.0 ? 1.0 : (q.x < 0.0 || q.x > 1.0 || q.y < 0.0 ? 0.0 : texture(uSrc, q).r);
+    if (o > m && uLong > 0.5) {
+      // a long hop must cross mostly sky-like pixels: thin twigs are fine, forests and canopies are not
+      vec2 d = vec2(float(i), float(j)) * uStep;
+      float path = (texture(uSrc, vUv + d * 0.25).g + texture(uSrc, vUv + d * 0.5).g + texture(uSrc, vUv + d * 0.75).g) / 3.0;
+      o *= smoothstep(0.35, 0.6, path);
+    }
+    m = max(m, o);
+  }
+  outColor = vec4(me.y * m, me.y, 0.0, 1.0);
 }`;
 
 const BRIGHT_FS = `
 #include common
-uniform sampler2D uInput, uDepth;
+uniform sampler2D uInput, uDepth, uSky;
 ${DEPTH_GLSL}
 void main() {
   vec2 t = 0.5 / vec2(960.0, 540.0);
@@ -46,7 +128,7 @@ void main() {
   }
   acc *= 0.25;
   float d = texture(uDepth, vUv).r;
-  float sky = skyMask(minDepth(vUv), luma(raw), raw, vUv);
+  float sky = skyFinal(vUv, raw);
   outColor = vec4(acc * (1.0 - sky), 1.0);
 }`;
 
@@ -65,7 +147,7 @@ void main() {
 
 const GRADE_FS = `
 #include common
-uniform sampler2D uInput, uDepth, uBloomTex;
+uniform sampler2D uInput, uDepth, uBloomTex, uSky;
 uniform float uTime, uAspect, uFade;
 uniform float uExp, uSat, uSkyRep, uNight, uSide, uBloom, uStars, uGlow;
 uniform vec3 uTint, uShadow, uLift, uSkyTop, uSkyHor, uSideCol;
@@ -90,7 +172,7 @@ void main() {
   vec3 src = texture(uInput, vUv).rgb;
   float lum0 = luma(src);
   float d = smoothDepth(vUv);
-  float sky = skyMask(minDepth(vUv), lum0, src, vUv);
+  float sky = skyFinal(vUv, src);
 
   // --- global grade (lights stay lit at night so windows and lamps pop)
   float hl = smoothstep(0.55, 0.92, lum0) * clamp(uNight * 1.1, 0.0, 1.0);
@@ -128,7 +210,7 @@ void main() {
     float cloud = clamp(lum0 / 0.72, 0.0, 1.6);
     float detail = mix(0.55 + 0.75 * cloud, 0.78 + 0.3 * cloud, uNight);
     vec3 skyCol = grad * detail;
-    float st = stars(vUv, uTime) * uStars * (1.0 - 0.6 * smoothstep(0.8, 1.2, cloud));
+    float st = stars(vUv, uTime) * uStars * smoothstep(0.75, 1.0, sky) * (1.0 - 0.6 * smoothstep(0.8, 1.2, cloud));
     skyCol += vec3(0.85, 0.92, 1.0) * st * 2.0;
     c = mix(c, skyCol, sky * uSkyRep);
   }
@@ -257,6 +339,9 @@ export default {
         a: ctx.target(W / 2, H / 2, { format: 'rgba16f', filter: 'linear' }),
         b: ctx.target(W / 4, H / 4, { format: 'rgba16f', filter: 'linear' }),
         c: ctx.target(W / 4, H / 4, { format: 'rgba16f', filter: 'linear' }),
+        sa: ctx.target(W / 2, H / 2, { format: 'rgba16f', filter: 'linear' }),
+        sb: ctx.target(W / 2, H / 2, { format: 'rgba16f', filter: 'linear' }),
+        sky: null, skyFid: -1,
       };
     }
     const touch = () => { lastTouch = clock; };
@@ -307,15 +392,32 @@ export default {
         const lx = -Math.cos(bodyA), lh = Math.sin(bodyA);
         T.sunA = sunA; T.moonA = moonA;
 
+        // sky reachability: sky-like pixels connected to the top edge (prefix product down each column)
+        if (T.skyFid !== c.frameId || !T.sky) {
+          T.skyFid = c.frameId;
+          const tx = [1 / (W / 2), 1 / (H / 2)];
+          c.draw(c.program(SKYLIKE_FS), { uInput: c.input, uDepth: engine.tex.depth, uSky: T.sb.tex }, T.sa);
+          c.draw(c.program(SKYCLOSE_FS), { uSrc: T.sa.tex, uTexel: tx }, T.sb);
+          let from = T.sb, to = T.sa;
+          const scan = c.program(SKYFLOOD_FS);
+          for (let round = 0; round < 6; round++) {
+            for (const k of [24, 12, 6, 3, 1]) {
+              c.draw(scan, { uSrc: from.tex, uStep: [k * tx[0], k * tx[1]], uLong: k > 2 ? 1 : 0 }, to);
+              [from, to] = [to, from];
+            }
+          }
+          T.sky = from;
+        }
+
         // bloom chain
         if (K.bloom > 0.01) {
-          c.draw(c.program(BRIGHT_FS), { uInput: c.input, uDepth: engine.tex.depth }, T.a);
+          c.draw(c.program(BRIGHT_FS), { uInput: c.input, uDepth: engine.tex.depth, uSky: T.sky.tex }, T.a);
           c.draw(c.program(BLUR_FS), { uSrc: T.a.tex, uDir: [1 / (W / 4), 0] }, T.b);
           c.draw(c.program(BLUR_FS), { uSrc: T.b.tex, uDir: [0, 1 / (H / 4)] }, T.c);
         } else T.c.clear([0, 0, 0, 1]);
 
         c.draw(c.program(GRADE_FS), {
-          uInput: c.input, uDepth: engine.tex.depth, uBloomTex: T.c.tex, uTime: c.time, uAspect: c.aspect, uFade: fade,
+          uInput: c.input, uDepth: engine.tex.depth, uBloomTex: T.c.tex, uSky: T.sky.tex, uTime: c.time, uAspect: c.aspect, uFade: fade,
           uExp: K.exp, uSat: K.sat, uSkyRep: K.skyRep, uNight: K.night, uSide: K.side, uBloom: K.bloom, uStars: K.stars, uGlow: K.glow,
           uTint: K.tint, uShadow: K.shadow, uLift: K.lift, uSkyTop: K.skyTop, uSkyHor: K.skyHor, uSideCol: K.sideCol,
           uLight: [lx, lh], uSunPos: [0.5 + lx * 0.6, 0.22 + lh * 0.5],

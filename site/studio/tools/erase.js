@@ -97,7 +97,18 @@ void main() {
     n = max(n, texture(uPrev, vUv + dir * 1.6 * uPx).r);
     n = max(n, texture(uPrev, vUv + dir * 3.4 * uPx).r * 0.98);
   }
-  float r = max(seed, d * n * uGrow);
+  // spread stays within a band around the painted area so passing traffic can't drag it across the frame
+  float near = smoothstep(0.2, 0.5, c);
+  for (int i = 0; i < 8; i++) {
+    float a = float(i) * 0.7853982 + 0.3927;
+    vec2 dir = vec2(cos(a), sin(a)) * uPx;
+    for (int j = 1; j <= 3; j++) {
+      vec2 su = xform(uMM, vUv + dir * float(j) * 24.0);
+      near = max(near, smoothstep(0.2, 0.5, texture(uMask, su).r * inside01(su)) * mix(1.0, 0.5, float(j == 3)));
+    }
+  }
+  near = smoothstep(0.4, 0.9, near);
+  float r = max(seed, d * n * uGrow * near);
   outColor = vec4(r, 0.0, 0.0, 1.0);
 }`;
 

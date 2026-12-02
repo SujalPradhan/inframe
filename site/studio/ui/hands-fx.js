@@ -47,7 +47,7 @@ export function createHandsFx(canvas, engine) {
         g.fillStyle = gr; g.beginPath(); g.arc(px, py, R, 0, 7); g.fill();
       }
       // ring that contracts into a dot
-      const ringR = lerp(26, 5.5, s.pinch) * u * (1 + s.pulse * .5);
+      const ringR = Math.max(1, lerp(26, 5.5, Math.min(1, Math.max(0, s.pinch))) * u * (1 + Math.max(0, s.pulse) * .5));
       g.save(); g.globalAlpha = s.a;
       g.shadowColor = rgb(.9); g.shadowBlur = (10 + s.pinch * 16) * dpr;
       g.lineWidth = lerp(2, 3, s.pinch) * dpr; g.strokeStyle = 'rgba(255,255,255,.95)';

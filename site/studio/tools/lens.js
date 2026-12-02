@@ -1,7 +1,7 @@
 // Lens — a glass loupe you hold in the air. Pinch to pick it up at your hand, spread two hands (or
-// scroll) to change the zoom from 1.5x to 6x, let go and it fades; pinch again and it comes back right
+// scroll) to change the zoom from 1.5x to 4x, let go and it fades; pinch again and it comes back right
 // at your hand. It magnifies the CURRENT pass-chain input (so it also magnifies whatever the tools
-// before it did) with sharpening, an optional "Enhance" (unsharp mask + contrast), refracting glass edge
+// before it did) with contrast-adaptive sharpening, an optional "Enhance" (stronger sharpening + contrast), refracting glass edge
 // with a touch of dispersion, vignette, specular glints and a soft drop shadow. A tiny ring beside the
 // glass reads out the depth of whatever is under the centre of the lens.
 
@@ -91,18 +91,14 @@ void main() {
       vec2 dr = d * k * ca, db = -d * k * ca;
       c = vec3(cubic(qw - dr).r, c.g, cubic(qw - db).b);
     }
-    // unsharp mask measured in SOURCE pixels so it sharpens real detail at any zoom, with halo limiter
-    float r1 = 1.0, r2 = 3.5;
-    vec3 t1 = tap(qw + vec2(r1, 0.0)), t2 = tap(qw - vec2(r1, 0.0)), t3 = tap(qw + vec2(0.0, r1)), t4 = tap(qw - vec2(0.0, r1));
-    vec3 t5 = tap(qw + vec2(r1, r1) * 0.7), t6 = tap(qw - vec2(r1, r1) * 0.7), t7 = tap(qw + vec2(r1, -r1) * 0.7), t8 = tap(qw + vec2(-r1, r1) * 0.7);
-    vec3 blur = (t1 + t2 + t3 + t4) * 0.15 + (t5 + t6 + t7 + t8) * 0.1;
-    vec3 big = 0.25 * (tap(qw + vec2(r2, 0.0)) + tap(qw - vec2(r2, 0.0)) + tap(qw + vec2(0.0, r2)) + tap(qw - vec2(0.0, r2)));
-    vec3 lo = min(min(min(t1, t2), min(t3, t4)), tap(qw));
-    vec3 hi = max(max(max(t1, t2), max(t3, t4)), tap(qw));
-    float amt = 0.3 + 0.95 * enh;
-    vec3 lc = c + (c - blur) * amt + (c - big) * 0.12 * enh;
-    float lim = 0.03 + 0.05 * (1.0 - enh);
-    lc = clamp(lc, lo - lim, hi + lim);
+    // contrast-adaptive sharpening (CAS-style) on the bicubic result, in SOURCE pixels: sharpens real
+    // edges without ringing or amplifying compression blocks
+    vec3 n1 = cubic(qw + vec2(1.0, 0.0)), n2 = cubic(qw - vec2(1.0, 0.0)), n3 = cubic(qw + vec2(0.0, 1.0)), n4 = cubic(qw - vec2(0.0, 1.0));
+    vec3 mn = min(c, min(min(n1, n2), min(n3, n4)));
+    vec3 mx = max(c, max(max(n1, n2), max(n3, n4)));
+    vec3 amp = sqrt(clamp(min(mn, 2.0 - mx) / max(mx, vec3(1e-4)), 0.0, 1.0));
+    vec3 w = -amp * mix(0.11, 0.2, enh);
+    vec3 lc = (c + (n1 + n2 + n3 + n4) * w) / (1.0 + 4.0 * w);
     lc = clamp(lc, 0.0, 1.0);
     // enhance: slight contrast + vibrance
     lc = (lc - 0.5) * (1.0 + 0.06 * enh) + 0.5;
@@ -223,13 +219,13 @@ export default {
   tagline: 'A glass loupe that follows your hand',
   hints: [
     { gesture: 'pinch-drag', text: 'Pinch to hold the loupe, let go and it fades' },
-    { gesture: 'two-hand', text: 'Spread two hands (or scroll) to zoom 1.5x to 6x' },
+    { gesture: 'two-hand', text: 'Spread two hands (or scroll) to zoom 1.5x to 4x' },
     { gesture: 'palm', text: 'Pinch again to recall it right at your hand' },
   ],
   create(engine, ctx) {
     const W = engine.size.w, H = engine.size.h;
     const params = [
-      { id: 'zoom', label: 'Zoom', min: 1.5, max: 5, step: 0.05, value: 2.4 },
+      { id: 'zoom', label: 'Zoom', min: 1.5, max: 4, step: 0.05, value: 2 },
       { id: 'size', label: 'Size', min: 70, max: 230, step: 1, value: 128 },
       { id: 'enhance', label: 'Enhance', min: 0, max: 1, step: 1, value: 1 },
     ];
@@ -239,7 +235,7 @@ export default {
     let held = false, twohand = false, wheelUntil = 0;
     let alpha = 0, appear = 0;
     let pos = [0.5, 0.5], target = [0.5, 0.5], vel = [0, 0];
-    let zoomSm = P('zoom'), zoomAtStart = 2.6;
+    let zoomSm = P('zoom'), zoomAtStart = 2;
     let scan = 1, enhPrev = 1, savedIn = null, savedOut = null, savedFrame = -1, lastVel = [0, 0];
     let savedU = null;
     let lastT = 0, pulse = 0, gauge = 0.5, gaugeKnown = false;

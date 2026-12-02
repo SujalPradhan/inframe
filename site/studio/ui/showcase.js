@@ -82,6 +82,11 @@ export function createShowcase({ engine, stage, clips, root }) {
     else await stage.softReset();
     await wait(r, 250);
   }
+  async function handoff(r) {
+    release();
+    cap.hidden = true; cursor.hidden = true;
+    if (engine.activeToolId) { engine.setActiveTool(null); engine.resetAll(); await wait(r, 550); }
+  }
   // drive a tool and make sure the dock + engine really are on it before the caption goes up
   async function drive(r, id) {
     for (let k = 0; k < 6 && alive(r); k++) {
@@ -109,15 +114,15 @@ export function createShowcase({ engine, stage, clips, root }) {
     }],
     ['city', 'freeze', 'Freeze', 'Paint a stripe and time stops inside it', async (r) => {
       await glide(r, [0.6, 0.12], 450);
-      await path(r, [[0.6, 0.12], [0.66, 0.3], [0.6, 0.5], [0.66, 0.7], [0.61, 0.95]], 1700, true);
+      await path(r, [[0.6, 0.12], [0.66, 0.3], [0.6, 0.5], [0.66, 0.7], [0.61, 0.88]], 1700, true);
       await wait(r, 4600);
     }],
     ['night', 'erase', 'Vanish', 'Scrub over the crossing and the people disappear', async (r) => {
-      await glide(r, [0.24, 0.5], 450);
+      await glide(r, [0.16, 0.47], 450);
       const z = [];
-      for (let i = 0; i <= 6; i++) z.push([0.24 + (i % 2) * 0.18, 0.5 + i * 0.045]);
-      await path(r, z, 2200, true);
-      await wait(r, 4000);
+      for (let i = 0; i <= 9; i++) z.push([0.16 + i * 0.052, i % 2 ? 0.74 : 0.47]);
+      await path(r, z, 2600, true);
+      await wait(r, 3600);
     }],
     ['night', 'neon', 'Neon', 'Draw glowing tubes that stick to the walls', async (r) => {
       await glide(r, [0.86, 0.3], 450);
@@ -139,24 +144,25 @@ export function createShowcase({ engine, stage, clips, root }) {
       await wait(r, 1600);
     }],
     ['football', 'clone', 'Clone', 'Pinch a player and drag: a live copy keeps playing', async (r) => {
-      await glide(r, [0.2, 0.46], 450);
-      await path(r, [[0.2, 0.46], [0.36, 0.52], [0.46, 0.62]], 1300, true);
-      await wait(r, 300);
-      await glide(r, [0.2, 0.46], 500);
-      await path(r, [[0.2, 0.46], [0.45, 0.4], [0.72, 0.62]], 1300, true);
-      await wait(r, 3200);
-    }],
-    ['travel', 'popout', 'Pop Out', 'Grab someone and pull them out of the frame', async (r) => {
-      await glide(r, [0.34, 0.62], 450);
-      await path(r, [[0.34, 0.62], [0.4, 0.55], [0.5, 0.46]], 1400, true, true);
-      await wait(r, 4200);
-      release();
-      await wait(r, 800);
+      await glide(r, [0.62, 0.42], 450);
+      await path(r, [[0.62, 0.42], [0.5, 0.45], [0.38, 0.47]], 1400, true);
+      await wait(r, 400);
+      await glide(r, [0.62, 0.42], 500);
+      await path(r, [[0.62, 0.42], [0.74, 0.4], [0.86, 0.42]], 1400, true);
+      await wait(r, 3000);
     }],
     ['nature', 'grade', 'Day / Night', 'Turn the clock on the whole scene', async (r) => {
       await glide(r, [0.15, 0.4], 450);
       await path(r, [[0.15, 0.4], [0.88, 0.4]], 3800, true);
       await wait(r, 2200);
+    }],
+    ['music', 'popout', 'Pop Out', 'Grab someone and pull them out of the frame', async (r) => {
+      await glide(r, [0.5, 0.3], 450);
+      await path(r, [[0.5, 0.3], [0.5, 0.3]], 300, true, true);
+      await path(r, [[0.5, 0.3], [0.55, 0.25], [0.62, 0.2]], 1300, false);
+      await wait(r, 4200);
+      release();
+      await wait(r, 800);
     }],
     ['music', 'parallax', 'Look Around', 'Move your hand and peek around inside the flat clip', async (r) => {
       await glide(r, [0.5, 0.5], 450);
@@ -173,6 +179,7 @@ export function createShowcase({ engine, stage, clips, root }) {
         const [clipId, id, title, text, play] = scenes[i];
         if (!engine.getTool(id)) continue;
         const nx = scenes[(i + 1) % scenes.length][0];
+        await handoff(r);
         await scene_clip(r, clipId);
         if (!alive(r)) break;
         if (!(await drive(r, id))) continue;
@@ -199,6 +206,7 @@ export function createShowcase({ engine, stage, clips, root }) {
     cap.hidden = true; cursor.hidden = true;
     document.body.classList.remove('showcase');
     if (savedTool) stage.setTool(savedTool, { silent: true });
+    if (stage.activeId && engine.activeToolId !== stage.activeId) engine.setActiveTool(stage.activeId);
     engine.resetAll();
     onStop?.(reason);
   }

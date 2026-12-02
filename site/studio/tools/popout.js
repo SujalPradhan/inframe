@@ -306,7 +306,13 @@ void main() {
     if (hm > 0.001) {
       // the plate where it shows something else than the frame (a real background), else a smooth fill
       vec3 plate = texture(uPlate, pu).rgb;
-      float pw = smoothstep(0.06, 0.16, length(plate - texture(uInput, pu).rgb));
+      // trust the plate only where it differs over a whole patch, not along thin edges the subject leaves in it
+      float dsum = 0.0;
+      for (int k = 0; k < 9; k++) {
+        vec2 o9 = vec2(float(k % 3) - 1.0, float(k / 3) - 1.0) * vec2(6.0 / 960.0, 6.0 / 540.0);
+        dsum += length(texture(uPlate, pu + o9).rgb - texture(uInput, pu + o9).rgb);
+      }
+      float pw = smoothstep(0.1, 0.22, dsum / 9.0) * smoothstep(0.06, 0.16, length(plate - texture(uInput, pu).rgb));
       vec3 fill = mix(pullPush(pu), plate, pw);
       // a little cut-out shading: the hole's upper-left lip throws a shadow into it
       float lip = smoothstep(0.2, 0.8, textureLod(uSubj, pu + vec2(0.006, -0.01), 2.0).r);

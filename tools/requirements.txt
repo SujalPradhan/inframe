@@ -1,0 +1,8 @@
+# Offline depth pipeline (tools/depth_pipeline.py). Plain pip:
+#   python3 -m venv tools/.venv && tools/.venv/bin/pip install -r tools/requirements.txt
+# On Apple Silicon the default torch wheel includes MPS; on Linux without a GPU you can save
+# ~2 GB with: pip install torch --index-url https://download.pytorch.org/whl/cpu
+torch>=2.2
+transformers>=4.45
+numpy>=1.26
+opencv-python-headless>=4.9

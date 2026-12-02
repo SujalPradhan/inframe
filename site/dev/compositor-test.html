@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Compositor Test Bench</title>
+<style>
+  :root {
+    --bg: #0b0c10; --panel: rgba(20, 22, 30, 0.72); --line: rgba(255, 255, 255, 0.08);
+    --text: #e8eaf0; --muted: #8b90a0; --accent: #4fe3ff; --accent2: #ff5fb4;
+    color-scheme: dark;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
+    font: 13px/1.4 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
+  body { display: grid; grid-template-columns: 1fr 300px; gap: 16px; padding: 16px; }
+  @media (max-width: 860px) { body { grid-template-columns: 1fr; } }
+  .stage { position: relative; align-self: start; border-radius: 14px; overflow: hidden;
+    box-shadow: 0 20px 60px rgba(0, 0, 0, 0.5), 0 0 0 1px var(--line); background: #000; }
+  canvas#out { display: block; width: 100%; aspect-ratio: 16 / 9; touch-action: none; cursor: grab; }
+  canvas#out:active { cursor: grabbing; }
+  .hud { position: absolute; left: 12px; top: 12px; display: flex; gap: 6px; pointer-events: none; }
+  .chip { background: rgba(0, 0, 0, 0.55); backdrop-filter: blur(8px); border: 1px solid var(--line);
+    padding: 4px 9px; border-radius: 999px; font-variant-numeric: tabular-nums; color: var(--muted); }
+  .chip b { color: var(--text); font-weight: 600; }
+  aside { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 14px 16px;
+    backdrop-filter: blur(16px); align-self: start; }
+  h1 { font-size: 14px; margin: 0 0 2px; letter-spacing: 0.02em; }
+  .sub { color: var(--muted); margin: 0 0 12px; font-size: 12px; }
+  .group { border-top: 1px solid var(--line); padding-top: 10px; margin-top: 10px; }
+  .row { display: grid; grid-template-columns: 82px 1fr 38px; align-items: center; gap: 8px; margin: 6px 0; }
+  .row label { color: var(--muted); }
+  .row output { text-align: right; font-variant-numeric: tabular-nums; color: var(--text); }
+  input[type=range] { width: 100%; accent-color: var(--accent); }
+  select, button { width: 100%; background: rgba(255, 255, 255, 0.06); color: var(--text);
+    border: 1px solid var(--line); border-radius: 8px; padding: 7px 9px; font: inherit; }
+  button { cursor: pointer; transition: background 0.15s; }
+  button:hover { background: rgba(255, 255, 255, 0.12); }
+  button.on { border-color: var(--accent); color: var(--accent); }
+  .btns { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-top: 8px; }
+  .hint { color: var(--muted); font-size: 11.5px; margin-top: 10px; }
+</style>
+</head>
+<body>
+  <div class="stage">
+    <canvas id="out"></canvas>
+    <div class="hud">
+      <span class="chip"><b id="fps">–</b> fps</span>
+      <span class="chip">scene depth under feet <b id="floor">–</b></span>
+      <span class="chip" id="src">fake person</span>
+    </div>
+  </div>
+  <aside>
+    <h1>Compositor test bench</h1>
+    <p class="sub">Drag on the video to move. Scroll to change depth.</p>
+    <select id="clip"></select>
+    <div class="btns">
+      <button id="cam">Use webcam</button>
+      <button id="depthview">Depth view</button>
+      <button id="snap">Stand on floor</button>
+      <button id="play">Pause</button>
+      <button id="sim" style="grid-column: span 2">Simulated webcam (segmented)</button>
+    </div>
+    <div class="group" id="sliders"></div>
+    <p class="hint">Depth uses the clip's scale: 1 = nearest (white), 0 = farthest. The person is visible where
+      their depth is nearer than the scene.</p>
+  </aside>
+
+<video id="scene" muted loop playsinline crossorigin="anonymous" style="display:none"></video>
+<video id="webcam" muted playsinline style="display:none"></video>
+
+<script type="module">
+import { createCompositor, DEFAULTS } from '../src/compositor.js';
+
+const $ = (id) => document.getElementById(id);
+const canvas = $('out'), sceneEl = $('scene'), camEl = $('webcam');
+const comp = createCompositor(canvas, { preserveDrawingBuffer: true });
+
+const params = { ...DEFAULTS, depth: 0.6, x: 0.5, y: 0.92, scale: 0.55, bottomFade: 0 };
+const SL = [
+  ['depth', 0, 1, 0.005], ['x', 0, 1, 0.005], ['y', 0, 1.2, 0.005], ['scale', 0.05, 1.5, 0.005],
+  ['feather', 0, 1, 0.01], ['colorMatch', 0, 1, 0.01], ['lightWrap', 0, 1, 0.01], ['haze', 0, 1, 0.01],
+  ['dof', 0, 1, 0.01], ['grain', 0, 1, 0.01], ['shadow', 0, 1, 0.01], ['depthSoftness', 0.002, 0.15, 0.002],
+  ['threshold', 0.05, 0.95, 0.01], ['bottomFade', 0, 0.3, 0.005],
+];
+const outs = {};
+for (const [k, min, max, step] of SL) {
+  const row = document.createElement('div'); row.className = 'row';
+  row.innerHTML = `<label for="s-${k}">${k}</label><input id="s-${k}" type="range" min="${min}" max="${max}" step="${step}"><output></output>`;
+  $('sliders').append(row);
+  const inp = row.querySelector('input'), out = row.querySelector('output');
+  inp.value = params[k]; out.textContent = (+params[k]).toFixed(2);
+  inp.addEventListener('input', () => { params[k] = +inp.value; out.textContent = (+inp.value).toFixed(2); });
+  outs[k] = { inp, out };
+}
+function setParam(k, v) { params[k] = v; if (outs[k]) { outs[k].inp.value = v; outs[k].out.textContent = (+v).toFixed(2); } }
+
+// --- fake person ---
+const person = new Image();
+person.src = 'fake-person.png';
+await person.decode();
+let camera = person, mask = person, maskChannel = 'a';
+
+// --- clips ---
+const qs = new URLSearchParams(location.search);
+let clips = [{ id: '_synthetic', title: 'Synthetic depth test', src: 'clips/_synthetic/clip.mp4' }];
+try {
+  const r = await fetch('../clips/clips.json');
+  if (r.ok) clips = clips.concat((await r.json()).filter((c) => c.id !== '_synthetic'));
+} catch {}
+for (const c of clips) { const o = document.createElement('option'); o.value = c.id; o.textContent = c.title || c.id; $('clip').append(o); }
+async function loadClip(id) {
+  const c = clips.find((c) => c.id === id) || clips[0];
+  $('clip').value = c.id;
+  sceneEl.src = '../' + c.src;
+  if (c.start) for (const k of ['depth', 'x', 'y', 'scale']) if (c.start[k] !== undefined) setParam(k, c.start[k]);
+  try { await sceneEl.play(); } catch (e) { console.warn('autoplay blocked', e); }
+}
+$('clip').onchange = () => loadClip($('clip').value);
+await loadClip(qs.get('clip') || '_synthetic');
+
+// --- controls ---
+$("depthview").onclick = () => { params.showDepth = !params.showDepth; $("depthview").classList.toggle('on', params.showDepth); };
+$('play').onclick = () => { if (sceneEl.paused) { sceneEl.play(); $('play').textContent = 'Pause'; } else { sceneEl.pause(); $('play').textContent = 'Play'; } };
+$('snap').onclick = () => { const d = comp.depthAt(params.x, Math.min(params.y, 1) - 0.01); if (d !== null) setParam('depth', Math.min(1, d + 0.01)); };
+let seg = null;
+// Simulated webcam: the fake person standing in a lit room, run through the REAL segmenter,
+// so the mask path (segmentation.js -> Uint8 mask -> joint-bilateral refine) is exercised.
+const sim = document.createElement('canvas'); sim.width = 640; sim.height = 360;
+const sctx = sim.getContext('2d');
+function drawSim(t) {
+  const g = sctx.createLinearGradient(0, 0, 640, 360);
+  g.addColorStop(0, '#d9c8b0'); g.addColorStop(1, '#8a7a68');
+  sctx.fillStyle = g; sctx.fillRect(0, 0, 640, 360);
+  sctx.fillStyle = 'rgba(60,50,40,0.35)'; sctx.fillRect(470, 40, 120, 200);   // a "door"
+  const sway = Math.sin(t / 700) * 30;
+  sctx.drawImage(person, 230 + sway, 20, 170, 340);
+}
+$('sim').onclick = async () => {
+  if (camera === sim) { camera = person; mask = person; maskChannel = 'a'; $('sim').classList.remove('on'); $('src').textContent = 'fake person'; return; }
+  $('src').textContent = 'loading segmenter…';
+  const { createSegmenter } = await import('../src/segmentation.js');
+  seg = seg || await createSegmenter();
+  camera = sim; maskChannel = 'auto'; setParam('bottomFade', 0);
+  $('sim').classList.add('on'); $('src').textContent = `simulated cam · ${seg.model} · ${seg.delegate}`;
+};
+$('cam').onclick = async () => {
+  if (camera === camEl) {
+    camera = person; mask = person; maskChannel = 'a'; setParam('bottomFade', 0);
+    $('cam').classList.remove('on'); $('src').textContent = 'fake person'; return;
+  }
+  try {
+    $('src').textContent = 'starting camera…';
+    const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 1280, height: 720, facingMode: 'user' } });
+    camEl.srcObject = stream; await camEl.play();
+    const { createSegmenter } = await import('../src/segmentation.js');
+    seg = seg || await createSegmenter();
+    camera = camEl; maskChannel = 'auto'; setParam('bottomFade', 0.05);
+    $('cam').classList.add('on'); $('src').textContent = `webcam · ${seg.model} · ${seg.delegate}`;
+  } catch (e) { console.error(e); $('src').textContent = 'camera failed: ' + e.message; }
+};
+
+// drag to move, wheel for depth
+let drag = null;
+canvas.addEventListener('pointerdown', (e) => { canvas.setPointerCapture(e.pointerId); const s = comp.canvasToScene(e.offsetX, e.offsetY); drag = { dx: params.x - s.x, dy: params.y - s.y }; });
+canvas.addEventListener('pointermove', (e) => { if (!drag) return; const s = comp.canvasToScene(e.offsetX, e.offsetY); setParam('x', s.x + drag.dx); setParam('y', s.y + drag.dy); });
+canvas.addEventListener('pointerup', () => { drag = null; });
+canvas.addEventListener('wheel', (e) => { e.preventDefault(); setParam('depth', Math.max(0, Math.min(1, params.depth - e.deltaY * 0.0008))); }, { passive: false });
+
+// --- loop ---
+let frames = 0, last = performance.now(), floorT = 0;
+function tick(now) {
+  if (camera === camEl && seg) mask = seg.segment(camEl, now);
+  if (camera === sim && seg) { drawSim(now); mask = seg.segment(sim, now); }
+  comp.render({ scene: sceneEl, camera, mask, params: { ...params, maskChannel } });
+  frames++;
+  if (now - last > 500) { $('fps').textContent = Math.round(frames * 1000 / (now - last)); frames = 0; last = now; }
+  if (now - floorT > 250) { floorT = now; const d = comp.depthAt(params.x, Math.min(params.y, 1) - 0.01); $('floor').textContent = d === null ? '–' : d.toFixed(2); }
+  requestAnimationFrame(tick);
+}
+requestAnimationFrame(tick);
+
+// hooks for automated tests
+window.__bench = { comp, params, setParam, sceneEl, loadClip, ready: true,
+  async seek(t) { sceneEl.pause(); sceneEl.currentTime = t; await new Promise((r) => sceneEl.addEventListener('seeked', r, { once: true })); } };
+</script>
+</body>
+</html>

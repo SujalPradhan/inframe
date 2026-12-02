@@ -28,7 +28,7 @@ and intuitive, and run in real time in the browser (static site, GitHub Pages, n
 - `site/studio/engine/brush.js` — shared brush helpers: world-locked paint masks, brush cursor, brush radius
 - `site/studio/dev.html` — bare engine harness (`?mouse=1` skips the camera, `?clip=id`, `?tool=id`, `?paused`); `window.engine`
 - `site/studio/tools/<id>.js` — one module per tool (one owner per tool). `freeze.js` and `erase.js` are the reference tools.
-- `site/studio/tools/index.js` — registry (static imports). Exports `DOCK_ORDER` / `dock` (what people see, keys 1-9, 0, -, =) and
+- `site/studio/tools/index.js` — registry (static imports). Exports `DOCK_ORDER` / `dock` (what people see, keys 1-9, 0, -, =, Q, W, E) and
   `CHAIN_ORDER` / `chain` (render order: geometry → time edits → portal → looks & lights → weather/neon → lens). A new tool
   must be added to both lists.
 - `site/studio/ui/showcase.js` — the scripted demo (synthetic pointer events + captions); `ui/landing.js` — landing tool strip
@@ -179,7 +179,7 @@ Mouse emulation: left-drag = pinch; wheel = wheel; **shift-drag** = two-hand aro
 (horizontal = spread/scale, vertical = rotate); two-finger touch = real two-hand gesture.
 Global gestures are handled by the UI (it reads `engine.input.hands` / the 'gesture' event), not tools:
 open-palm swipe left/right = previous/next tool; both palms open held 1 s = reset all; fist held = pause/play.
-Keyboard: 1–9, 0, -, = tools (dock order), [ ] cycle, Z clear the active tool, Space play/pause, R reset all, ←/→ clips,
+Keyboard: 1–9, 0, -, =, Q, W, E tools (dock order), [ ] cycle, Z clear the active tool, Space play/pause, R reset all, ←/→ clips,
 S snapshot, C record, D showcase, F fullscreen, H help.
 Tools may use swipe up/down, roll, palm-hold and wheel freely. A tool that needs fast left/right hand motion can
 declare `capturesSwipe: true` on its instance (global left/right swipes are ignored while it is active) or a method

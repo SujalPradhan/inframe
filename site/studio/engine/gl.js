@@ -272,7 +272,7 @@ export function createTextureArray(gl, w, h, layers, { filter = 'linear' } = {})
   return { tex, w, h, layers };
 }
 
-export function loadImage(url) {
+function loadImageOnce(url) {
   return new Promise((resolve, reject) => {
     const img = new Image();
     img.crossOrigin = 'anonymous';
@@ -281,6 +281,15 @@ export function loadImage(url) {
     img.onerror = () => reject(new Error(`[gl] failed to load ${url}`));
     img.src = url;
   });
+}
+
+// Retries transient network failures (e.g. a reset connection) with backoff before giving up,
+// so one flaky request doesn't disable a clip's plates.
+export async function loadImage(url, retries = 3) {
+  for (let i = 0; ; i++) {
+    try { return await loadImageOnce(i ? url + (url.includes('?') ? '&' : '?') + 'r=' + i : url); }
+    catch (e) { if (i >= retries) throw e; await new Promise((r) => setTimeout(r, 300 * 2 ** i)); }
+  }
 }
 
 // ---- tiny mat3 helpers (column-major Float32Array(9), as GLSL mat3 expects) ----

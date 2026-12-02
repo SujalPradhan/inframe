@@ -34,7 +34,7 @@ Everywhere: **hold an open palm still** to clear the current tool, **swipe an op
 switch tools, **hold both palms open** to reset everything, **hold a fist** to pause. Tools stack: freeze a
 stripe, then relight it, rain on it and draw neon over it.
 
-Keys: `1`–`9`, `0`, `-`, `=` pick tools, `[` `]` cycle, `Z` clears the tool, `R` resets all, `Space`
+Keys: `1`–`9`, `0`, `-`, `=`, `Q`, `W`, `E` pick tools, `[` `]` cycle, `Z` clears the tool, `R` resets all, `Space`
 play / pause, `←` `→` clips, `S` snapshot (PNG), `C` record (WebM), `D` showcase, `F` fullscreen, `H` help.
 Add `?debug=1` for an fps / quality readout.
 

@@ -21,19 +21,56 @@ uniform mat3 uMB;
 uniform float uHasBaked;
 uniform float uFade;                // global 1 -> 0 while clearing
 uniform float uTime;
+uniform float uCue;                 // 0..1: freeze tool is active -> show what is frozen
+uniform sampler2D uPlate;
+uniform vec2 uVid;
 
-vec4 slot(int i, out float glow) {
+float chan(vec4 v, int i) { return i == 0 ? v.r : i == 1 ? v.g : i == 2 ? v.b : v.a; }
+
+vec4 slot(int i, out float glow, out float line) {
   mat3 M = i == 0 ? uM0 : i == 1 ? uM1 : i == 2 ? uM2 : uM3;
   vec2 uv = xform(M, vUv);
   float ok = inside01(uv);
-  vec4 mm = texture(uMask, uv);
-  float raw = (i == 0 ? mm.r : i == 1 ? mm.g : i == 2 ? mm.b : mm.a) * ok;
-  float m = smoothstep(0.0, 0.6, raw);          // solid interior (no seams between passes), feathered rim
+  float raw = chan(texture(uMask, uv), i) * ok;
+  float rawBase = raw;
   vec3 c = i == 0 ? texture(uSnap0, uv).rgb : i == 1 ? texture(uSnap1, uv).rgb : i == 2 ? texture(uSnap2, uv).rgb : texture(uSnap3, uv).rgb;
+  // A mover (pedestrian) that straddles the rim would show twice: the frozen half inside and the
+  // live half outside. Grow the region over frozen-snapshot pixels that differ from the clean plate
+  // and sit right next to the region, so the whole figure is frozen together.
+  if (raw < 0.98) {
+    float dil = 0.0;
+    for (int a = 0; a < 8; a++) {
+      float an = float(a) * 0.7853982;
+      vec2 d = vec2(cos(an), sin(an)) / uVid;
+      dil = max(dil, chan(texture(uMask, uv + d * 9.0), i) * 0.98);
+      dil = max(dil, chan(texture(uMask, uv + d * 20.0), i) * 0.9);
+      dil = max(dil, chan(texture(uMask, uv + d * 34.0), i) * 0.8);
+    }
+    if (dil > 0.2) {
+      vec3 sa = vec3(0.0), pa = vec3(0.0);
+      for (int k = 0; k < 5; k++) {
+        vec2 o = (k == 0 ? vec2(0.0) : k == 1 ? vec2(3.0, 0.0) : k == 2 ? vec2(-3.0, 0.0) : k == 3 ? vec2(0.0, 3.0) : vec2(0.0, -3.0)) / uVid;
+        sa += (i == 0 ? texture(uSnap0, uv + o).rgb : i == 1 ? texture(uSnap1, uv + o).rgb : i == 2 ? texture(uSnap2, uv + o).rgb : texture(uSnap3, uv + o).rgb);
+        pa += texture(uPlate, vUv + o).rgb;
+      }
+      float mv = smoothstep(0.08, 0.2, length(sa - pa) * 0.2);
+      raw = max(raw, smoothstep(0.2, 0.8, dil) * mv * 0.95 * ok);
+    }
+  }
+  float m = smoothstep(0.0, 0.8, raw);          // solid interior (no seams between passes), very soft rim
   float g = i == 0 ? uGlow.x : i == 1 ? uGlow.y : i == 2 ? uGlow.z : uGlow.w;
   // edge band of the soft mask
   float edge = smoothstep(0.01, 0.2, raw) * (1.0 - smoothstep(0.25, 0.55, raw));
   glow = edge * g;
+  // thin constant-width contour at the 0.5 level, for the lasting "this is frozen" cue
+  float fw = max(fwidth(rawBase), 1e-4);
+  float mn = 1.0;
+  for (int a = 0; a < 4; a++) {
+    vec2 d = (a == 0 ? vec2(7.0, 0.0) : a == 1 ? vec2(-7.0, 0.0) : a == 2 ? vec2(0.0, 7.0) : vec2(0.0, -7.0)) / uVid;
+    mn = min(mn, chan(texture(uMask, uv + d), i));
+  }
+  // only the outer rim, not the valleys between overlapping strokes
+  line = (1.0 - smoothstep(0.0, 1.6 * fw, abs(rawBase - 0.42))) * step(0.04, rawBase) * ok * (1.0 - smoothstep(0.2, 0.45, mn));
   return vec4(c, m);
 }
 
@@ -47,12 +84,19 @@ void main() {
     col = mix(col, b.rgb, b.a);
     cover = b.a;
   }
-  float glowSum = 0.0, tint = 0.0;
+  float glowSum = 0.0, tint = 0.0, lineSum = 0.0, inside = 0.0;
+  float lns[4] = float[4](0.0, 0.0, 0.0, 0.0), cvs[4] = float[4](0.0, 0.0, 0.0, 0.0);
+  if (uHasBaked > 0.5) {
+    vec2 ub = xform(uMB, vUv);
+    float a = texture(uBaked, ub).a * inside01(ub);
+    inside = a;
+  }
   for (int rank = 0; rank < 4; rank++) {
     for (int i = 0; i < 4; i++) {
       if (int(uOrder[i] + 0.5) != rank || uOrder[i] < -0.5) continue;
-      float g;
-      vec4 s = slot(i, g);
+      float g, ln;
+      vec4 s = slot(i, g, ln);
+      lns[i] = ln; cvs[i] = s.a; inside = max(inside, s.a);
       col = mix(col, s.rgb, s.a);
       cover = max(cover, s.a);
       glowSum += g;
@@ -60,6 +104,13 @@ void main() {
       tint = max(tint, s.a * gi);
     }
   }
+  // a stroke's rim that lies inside another stroke is not an outline of the frozen area
+  for (int i = 0; i < 4; i++) {
+    float other = 0.0;
+    for (int j = 0; j < 4; j++) if (j != i) other = max(other, cvs[j]);
+    lineSum = max(lineSum, lns[i] * (1.0 - smoothstep(0.35, 0.85, other)));
+  }
+  if (uHasBaked > 0.5) { vec2 ub = xform(uMB, vUv); float a = texture(uBaked, ub).a * inside01(ub); float fwb = max(fwidth(a), 1e-4); float bl = (1.0 - smoothstep(0.0, 1.6 * fwb, abs(a - 0.42))) * step(0.04, a); float oc = 0.0; for (int j = 0; j < 4; j++) oc = max(oc, cvs[j]); lineSum = max(lineSum, bl * (1.0 - smoothstep(0.35, 0.85, oc))); }
   // frosty tint inside freshly frozen regions, shimmering edge
   vec3 ice = vec3(0.62, 0.86, 1.0);
   float l = luma(col);
@@ -68,6 +119,11 @@ void main() {
   float sparkle = smoothstep(0.72, 0.95, vnoise(vUv * vec2(420.0, 236.0) + uTime * 6.0));
   float shimmer = clamp(glowSum, 0.0, 1.0) * (0.55 + 0.45 * n);
   col += ice * shimmer * 0.55 + vec3(1.0) * sparkle * clamp(glowSum, 0.0, 1.0) * 0.6;
+  // lasting cue while the Freeze tool is active: a thin, slowly crawling frost line + a cool breath inside
+  float crawl = 0.55 + 0.45 * sin(vnoise(vUv * vec2(34.0, 19.0)) * 9.0 - uTime * 1.6);
+  float tw = smoothstep(0.55, 0.95, vnoise(vUv * vec2(300.0, 170.0) + uTime * 2.2));
+  col = mix(col, col * vec3(0.93, 0.99, 1.07) + vec3(0.0, 0.01, 0.025), 0.5 * uCue * inside);
+  col += ice * clamp(lineSum, 0.0, 1.0) * uCue * (0.3 * crawl + 0.25 * tw);
   outColor = vec4(mix(live, col, uFade), 1.0);
 }`;
 
@@ -108,11 +164,11 @@ export default {
     let mask = null, snaps = null, baked = null, bakedFrame = 0, hasBaked = false;
     const slots = Array.from({ length: SLOTS }, (_, i) => ({ i, used: false, frame: 0, rank: -1, born: 0, glowUntil: 0 }));
     let painting = null, clearing = 0, rankCounter = 0, pulse = 0, hover = null, lastRadius = 45;
-    let sizeAtTwohand = 90;
+    let sizeAtTwohand = 90, cue = 0;
 
     function ensure() {
       if (mask) return;
-      mask = createPaintMask(ctx, { scale: 0.5, feather: 0.55 });
+      mask = createPaintMask(ctx, { scale: 0.5, feather: 0.7 });
       snaps = slots.map(() => ctx.target(W, H, { format: 'rgba8' }));
       baked = [ctx.target(W, H, { format: 'rgba8' }), ctx.target(W, H, { format: 'rgba8' })];
     }
@@ -218,6 +274,8 @@ export default {
           fade = fade * fade * (3 - 2 * fade);
           if (fade <= 0) { finishClear(); c.copy(c.input, c.output); return; }
         }
+        cue += ((engine.activeToolId === 'freeze' ? 1 : 0) - cue) * Math.min(1, c.dt * 6);
+        if (cue < 0.002) cue = 0;
         const glow = slots.map((s) => {
           if (!s.used) return 0;
           const k = Math.max(0, Math.min(1, (s.glowUntil - t) / GLOW_S));
@@ -229,7 +287,7 @@ export default {
           uM0: mask.matrix(0), uM1: mask.matrix(1), uM2: mask.matrix(2), uM3: mask.matrix(3),
           uOrder: ranks(), uGlow: glow,
           uBaked: baked[0].tex, uMB: engine.motion.matrix(engine.motion.frameIndex, bakedFrame), uHasBaked: hasBaked ? 1 : 0,
-          uFade: fade,
+          uFade: fade, uCue: cue, uVid: [W, H],
         };
         c.draw(c.program(COMPOSITE_FS), u);
       },

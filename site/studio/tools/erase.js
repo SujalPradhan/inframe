@@ -4,8 +4,9 @@
 // instead of a hard swap. Plates come from tools/make_plates.py (depth-aware temporal median per
 // key frame, warped to the current frame by the engine), so even people who linger get removed.
 import { createPaintMask, drawBrushCursor, brushRadius } from '../engine/brush.js';
+import { createTextureArray, loadImage } from '../engine/gl.js';
 
-const DISSOLVE_S = 0.75;
+const DISSOLVE_S = 0.6;
 const CLEAR_S = 0.5;
 const STATS_W = 256, STATS_H = 144;
 
@@ -20,26 +21,124 @@ void main() {
   outColor = vec4(min(cov, p + uStep), 0.0, 0.0, 1.0);
 }`;
 
+
+// ---- clean plate: pick, per pixel, the most background-like of 5 neighbouring key plates.
+// A pixel that is a mover in one key (a person standing around for a moment) is an outlier among
+// the five, so the medoid skips it; candidates that merely repeat the live frame are penalised so a
+// person who lingers in several keys is still replaced by a key where they are gone.
+const CLEAN_FS = `
+#include common
+uniform highp sampler2DArray uKeys;
+uniform mat3 uK0, uK1, uK2, uK3, uK4;
+uniform vec4 uL;          // layers 0..3
+uniform float uL4;
+uniform sampler2D uInput, uPlate;
+mat3 km(int i) { return i == 0 ? uK0 : i == 1 ? uK1 : i == 2 ? uK2 : i == 3 ? uK3 : uK4; }
+void main() {
+  vec3 live = texture(uInput, vUv).rgb;
+  vec3 c[5]; float ok[5];
+  vec3 fallback = texture(uPlate, vUv).rgb;
+  for (int i = 0; i < 5; i++) {
+    float layer = i == 0 ? uL.x : i == 1 ? uL.y : i == 2 ? uL.z : i == 3 ? uL.w : uL4;
+    vec2 u = xform(km(i), vUv);
+    ok[i] = inside01(u);
+    c[i] = ok[i] > 0.5 ? texture(uKeys, vec3(u, layer)).rgb : fallback;
+  }
+  float best = 1e9; vec3 pick = fallback;
+  for (int i = 0; i < 5; i++) {
+    float s = 0.0;
+    for (int j = 0; j < 5; j++) s += length(c[i] - c[j]);
+    s -= 1.4 * min(length(c[i] - live), 0.5);
+    s += (1.0 - ok[i]) * 4.0;
+    if (s < best) { best = s; pick = c[i]; }
+  }
+  outColor = vec4(pick, 1.0);
+}`;
+
+// where the live frame differs from the clean plate (half res, soft)
+const DIFF_FS = `
+#include common
+uniform sampler2D uInput, uClean;
+uniform vec2 uPx;
+void main() {
+  vec3 a = vec3(0.0), b = vec3(0.0);
+  for (int i = 0; i < 5; i++) {
+    vec2 o = i == 0 ? vec2(0.0) : i == 1 ? vec2(1.5, 0.0) : i == 2 ? vec2(-1.5, 0.0) : i == 3 ? vec2(0.0, 1.5) : vec2(0.0, -1.5);
+    a += texture(uInput, vUv + o * uPx).rgb; b += texture(uClean, vUv + o * uPx).rgb;
+  }
+  a *= 0.2; b *= 0.2;
+  float d = length(a - b);
+  // tolerate a global brightness drift: compare also after matching luma
+  float la = luma(a), lb = luma(b);
+  float d2 = length(a - b * (la + 0.02) / (lb + 0.02));
+  d = mix(d, min(d, d2 * 1.3), 0.6);
+  outColor = vec4(smoothstep(0.075, 0.19, d), 0.0, 0.0, 1.0);
+}`;
+
+// region grow: the erase spreads from finished brush paint through everything that differs from
+// the plate, so the whole mover (edges, shadows, limbs poking out of the brush) goes with it.
+const REACH_FS = `
+#include common
+uniform sampler2D uPrev, uDiff, uMask, uProg;
+uniform mat3 uMM;
+uniform vec2 uPx;
+uniform float uGrow;      // 0 = no spread
+void main() {
+  vec2 mu = xform(uMM, vUv);
+  float ok = inside01(mu);
+  float c = texture(uMask, mu).r * ok;
+  float p = texture(uProg, mu).r * ok;
+  float seed = smoothstep(0.3, 0.65, c) * smoothstep(0.55, 0.97, p / max(c, 1e-3));
+  float d = texture(uDiff, vUv).r;
+  float n = texture(uPrev, vUv).r;
+  for (int i = 0; i < 8; i++) {
+    float a = float(i) * 0.7853982;
+    vec2 dir = vec2(cos(a), sin(a));
+    n = max(n, texture(uPrev, vUv + dir * 1.6 * uPx).r);
+    n = max(n, texture(uPrev, vUv + dir * 3.4 * uPx).r * 0.98);
+  }
+  float r = max(seed, d * n * uGrow);
+  outColor = vec4(r, 0.0, 0.0, 1.0);
+}`;
+
+// soften + dilate the grown region into the final erase alpha
+const FINAL_FS = `
+#include common
+uniform sampler2D uReach;
+uniform vec2 uPx;
+void main() {
+  float s = texture(uReach, vUv).r * 2.0, w = 2.0;
+  for (int i = 0; i < 8; i++) {
+    float a = float(i) * 0.7853982;
+    vec2 dir = vec2(cos(a), sin(a));
+    s += texture(uReach, vUv + dir * 2.0 * uPx).r * 1.2;
+    s += texture(uReach, vUv + dir * 4.2 * uPx).r * 0.7;
+    w += 1.9;
+  }
+  float b = s / w;
+  outColor = vec4(smoothstep(0.05, 0.5, b), 0.0, 0.0, 1.0);
+}`;
+
 // weighted statistics outside the erased area (for colour matching + fill), mipmapped afterwards
 const STATS_A_FS = `
 #include common
 uniform sampler2D uMask; uniform mat3 uMM;
-uniform sampler2D uInput;
+uniform sampler2D uInput, uEff;
 void main() {
   vec2 mu = xform(uMM, vUv);
-  float m = texture(uMask, mu).r * inside01(mu);
+  float m = max(texture(uMask, mu).r * inside01(mu), texture(uEff, vUv).r);
   float w = 1.0 - smoothstep(0.0, 0.35, m);
   outColor = vec4(texture(uInput, vUv).rgb * w, w);
 }`;
 const STATS_B_FS = `
 #include common
 uniform sampler2D uMask; uniform mat3 uMM;
-uniform sampler2D uPlate, uDepth;   // auto-bound
+uniform sampler2D uClean, uEff, uDepth;   // uDepth auto-bound
 void main() {
   vec2 mu = xform(uMM, vUv);
-  float m = texture(uMask, mu).r * inside01(mu);
+  float m = max(texture(uMask, mu).r * inside01(mu), texture(uEff, vUv).r);
   float w = 1.0 - smoothstep(0.0, 0.35, m);
-  outColor = vec4(texture(uPlate, vUv).rgb * w, texture(uDepth, vUv).r * w);
+  outColor = vec4(texture(uClean, vUv).rgb * w, texture(uDepth, vUv).r * w);
 }`;
 
 const COMPOSITE_FS = `
@@ -54,7 +153,8 @@ uniform float uFade;
 uniform float uTime;
 uniform float uMaxLod;
 uniform int uDebug;
-uniform sampler2D uPlate, uDepth;   // auto-bound
+uniform sampler2D uClean, uEff;
+uniform vec2 uRes;
 
 // pull-push: normalised convolution over the mip chain, finest level that has enough support wins.
 // A = (frame*w, w), B = (plate*w, depth*w) share the weight w = A.a
@@ -102,16 +202,26 @@ void main() {
     embers += f * g * (1.0 - rise);
   }
 
-  if (cov < 0.002 && embers < 0.001) { outColor = vec4(live, 1.0); return; }
+  float eff = texture(uEff, vUv).r;
+  if (uDebug == 6) { outColor = vec4(eff, cov, texture(uProg, uvm).r, 1.0); return; }
+  if (cov < 0.002 && eff < 0.002 && embers < 0.001) { outColor = vec4(live, 1.0); return; }
 
   // colour-matched plate
   vec3 Af; vec4 B; float sup;
   pullPush(vUv, Af, B, sup);            // live frame / plate+depth around the hole
   vec4 A = vec4(Af, 1.0);
-  vec3 plate = texture(uPlate, vUv).rgb;
+  vec2 px = 1.0 / uRes;
+  vec3 plate = texture(uClean, vUv).rgb;
+  // light unsharp on the plate: key plates are soft after warping
+  vec3 pbl = (texture(uClean, vUv + vec2(px.x, 0.0)).rgb + texture(uClean, vUv - vec2(px.x, 0.0)).rgb
+            + texture(uClean, vUv + vec2(0.0, px.y)).rgb + texture(uClean, vUv - vec2(0.0, px.y)).rgb) * 0.25;
+  plate = clamp(plate + (plate - pbl) * 0.55, 0.0, 1.0);
   float known = smoothstep(0.05, 0.35, sup);   // enough unerased surroundings to trust the stats
-  vec3 gain = mix(vec3(1.0), clamp((A.rgb + 0.02) / (B.rgb + 0.02), vec3(0.55), vec3(1.8)), known);
+  vec3 gain = mix(vec3(1.0), clamp((A.rgb + 0.02) / (B.rgb + 0.02), vec3(0.7), vec3(1.45)), known);
   vec3 matched = plate * gain;
+  // film grain so the patch is not softer / cleaner than the footage around it
+  float gn = hash12(floor(vUv * uRes) + fract(uTime * 7.31) * 113.0) + hash12(floor(vUv * uRes * 1.0) * 1.7 + fract(uTime * 3.7) * 71.0) - 1.0;
+  matched += gn * 0.026 * (0.5 + luma(matched));
 
   vec3 bg = matched;
 
@@ -119,14 +229,15 @@ void main() {
   float n = fbm(uvm * vec2(16.0, 9.0) * 1.6);
   float th = 0.08 + n * 0.8;
   float reveal = smoothstep(th - 0.05, th + 0.05, p / max(cov, 1e-3) * 0.98);
-  float m = smoothstep(0.0, 0.6, cov) * reveal;   // solid interior, feathered rim
+  float m = max(smoothstep(0.0, 0.6, cov) * reveal, eff);   // solid interior, feathered rim; spilled-over mover pixels follow
   float edge = (1.0 - abs(reveal * 2.0 - 1.0)) * step(0.02, cov) * step(p, cov - 0.01);
 
   vec3 col = mix(live, bg, m);
   if (uDebug == 1) col = A.rgb; else if (uDebug == 2) col = B.rgb; else if (uDebug == 3) col = vec3(known);
-  else if (uDebug == 4) col = matched;
+  else if (uDebug == 4) col = matched; else if (uDebug == 5) col = plate; else if (uDebug == 6) col = vec3(eff); else if (uDebug == 7) col = texture(uClean, vUv).rgb;
   vec3 hot = vec3(1.0, 0.78, 0.45);
   col += hot * edge * 0.9 + vec3(1.0, 0.9, 0.7) * min(embers, 1.0) * 0.9;
+  if (uDebug >= 5) { col = uDebug == 7 ? texture(uClean, vUv).rgb : uDebug == 6 ? vec3(eff) : col; outColor = vec4(col, 1.0); return; }
   outColor = vec4(mix(live, col, uFade), 1.0);
 }`;
 
@@ -145,6 +256,7 @@ export default {
     const params = [{ id: 'size', label: 'Brush', min: 20, max: 260, step: 1, value: 80 }];
     const P = (id) => params.find((p) => p.id === id).value;
     let mask = null, prog = null, statA = null, statB = null, used = false;
+    let clean = null, diff = null, reach = null, eff = null, keys = null, keysFor = null;
     let painting = false, lastPaint = -1e9, clearing = 0, lastRadius = 40, sizeAtTwohand = 80, pulse = 0;
     const now = () => performance.now() / 1000;
 
@@ -154,6 +266,44 @@ export default {
       prog = [ctx.target(mask.w, mask.h, { format: 'r8' }), ctx.target(mask.w, mask.h, { format: 'r8' })];
       statA = ctx.target(STATS_W, STATS_H, { format: 'rgba16f', mipmap: true });
       statB = ctx.target(STATS_W, STATS_H, { format: 'rgba16f', mipmap: true });
+      clean = ctx.target(engine.size.w, engine.size.h, { format: 'rgba8' });
+      diff = ctx.target(mask.w, mask.h, { format: 'r8' });
+      reach = [ctx.target(mask.w, mask.h, { format: 'r8' }), ctx.target(mask.w, mask.h, { format: 'r8' })];
+      eff = ctx.target(mask.w, mask.h, { format: 'r8' });
+      loadKeys();
+    }
+
+    // key plates, loaded here so the tool can choose between them (the engine only exposes their blend)
+    async function loadKeys() {
+      const entry = engine.clip;
+      const url = entry && entry.plates;
+      if (!url || keysFor === url) return;
+      keysFor = url; keys = null;
+      try {
+        const meta = await (await fetch(url)).json();
+        const imgs = await Promise.all(meta.files.map((f) => loadImage(new URL(f, new URL('./', url)).href)));
+        if (keysFor !== url) return;
+        const gl = ctx.gl;
+        const arr = createTextureArray(gl, meta.width, meta.height, imgs.length);
+        gl.bindTexture(gl.TEXTURE_2D_ARRAY, arr.tex);
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+        imgs.forEach((img, i) => gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, i, meta.width, meta.height, 1, gl.RGBA, gl.UNSIGNED_BYTE, img));
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+        keys = { tex: arr.tex, frames: meta.keys, n: imgs.length };
+      } catch (e) { console.warn('[erase] key plates unavailable, using the blended plate', e); }
+    }
+
+    // choose 5 neighbouring keys around the current frame and run the medoid pass into `clean`
+    function buildClean(c) {
+      if (!keys || keys.n < 5 || !engine.motion.available) return c.engine.tex.plate;
+      const f = engine.motion.frameIndex, kf = keys.frames;
+      let near = 0, bd = 1e9;
+      kf.forEach((k, i) => { const d = Math.abs(k - f); if (d < bd) { bd = d; near = i; } });
+      const start = Math.max(0, Math.min(keys.n - 5, near - 2));
+      const u = { uKeys: { array: keys.tex }, uInput: c.input, uPlate: c.engine.tex.plate, uL: [start, start + 1, start + 2, start + 3], uL4: start + 4 };
+      for (let i = 0; i < 5; i++) u['uK' + i] = engine.motion.matrix(f, kf[start + i]);
+      c.draw(c.program(CLEAN_FS), u, clean);
+      return clean.tex;
     }
 
     function paint(ev) {
@@ -168,11 +318,14 @@ export default {
       clearing = 0; used = false;
       mask?.clear(-1);
       prog?.forEach((t) => t.clear([0, 0, 0, 0]));
+      reach?.forEach((t) => t.clear([0, 0, 0, 0]));
+      eff?.clear([0, 0, 0, 0]);
     }
 
     const inst = {
       params,
       setParam(id, v) { const p = params.find((x) => x.id === id); if (p) p.value = v; },
+      onClip() { keys = null; keysFor = null; if (mask) loadKeys(); finishClear(); },
       activate() {}, deactivate() { painting = false; mask?.end(0); },
       onPointer(ev) {
         if (ev.type === 'down') {
@@ -205,11 +358,19 @@ export default {
           prog.reverse();
         }
         const mm = mask.matrix(0);
-        c.draw(c.program(STATS_A_FS), { uMask: mask.tex, uMM: mm, uInput: c.input }, statA);
-        c.draw(c.program(STATS_B_FS), { uMask: mask.tex, uMM: mm }, statB);
+        const cleanTex = buildClean(c);
+        const px = [1 / mask.w, 1 / mask.h];
+        c.draw(c.program(DIFF_FS), { uInput: c.input, uClean: cleanTex, uPx: px }, diff);
+        for (let k = 0; k < 2; k++) {
+          c.draw(c.program(REACH_FS), { uPrev: reach[0].tex, uDiff: diff.tex, uMask: mask.tex, uProg: prog[0].tex, uMM: mm, uPx: px, uGrow: 1 }, reach[1]);
+          reach.reverse();
+        }
+        c.draw(c.program(FINAL_FS), { uReach: reach[0].tex, uPx: px }, eff);
+        c.draw(c.program(STATS_A_FS), { uMask: mask.tex, uMM: mm, uInput: c.input, uEff: eff.tex }, statA);
+        c.draw(c.program(STATS_B_FS), { uMask: mask.tex, uMM: mm, uClean: cleanTex, uEff: eff.tex }, statB);
         statA.mips(); statB.mips();
         c.draw(c.program(COMPOSITE_FS), {
-          uInput: c.input, uMask: mask.tex, uProg: prog[0].tex, uMM: mm,
+          uInput: c.input, uMask: mask.tex, uProg: prog[0].tex, uMM: mm, uClean: cleanTex, uEff: eff.tex, uRes: [engine.size.w, engine.size.h],
           uStatA: statA.tex, uStatB: statB.tex, uFade: fade, uDebug: 0, uMaxLod: Math.floor(Math.log2(STATS_W)),
         });
       },

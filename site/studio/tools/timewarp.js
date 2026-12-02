@@ -10,7 +10,7 @@
 import { createPaintMask, drawBrushCursor, brushRadius } from '../engine/brush.js';
 
 const SLOTS = 4;
-const MAX_DELAY_S = 1.85;       // history ring is 48 frames @ 25 fps
+let MAX_DELAY_S = 1.85;         // set from the history ring size in create()
 const MERGE_S = 0.14;           // strokes within this delay share a layer
 const CLEAR_S = 0.45;
 const GHOSTS = 6;
@@ -28,6 +28,7 @@ uniform vec4 uRim;                   // 0..1 flash per slot
 uniform vec4 uHue;
 uniform float uFade;
 uniform float uEcho, uDecay, uTrail, uTime;
+uniform float uCue, uFilm;           // region edge visible while the tool is active; film look on delayed regions
 uniform mat3 uE0, uE1, uE2, uE3, uE4, uE5;
 uniform mat3 uH0, uH1, uH2, uH3;     // current uv -> uv of the frame ago back (camera compensation)
 
@@ -87,11 +88,19 @@ void main() {
       vec2 hu = xform(HM, vUv);
       vec3 d = historyAt(hu, ago).rgb;
       vec3 rc = hsv2rgb(vec3(uHue[i], 0.75, 1.0));
-      float edge = smoothstep(0.01, 0.2, raw) * (1.0 - smoothstep(0.25, 0.6, raw));
+      // the effect is the hero: delayed areas get a gentle film look (cooler, a touch desaturated, soft contrast, grain)
+      float dl = luma(d);
+      vec3 film = mix(vec3(dl), d, 0.62) * vec3(0.96, 1.0, 1.05);
+      film = (film - 0.5) * 0.94 + 0.5 - 0.012;
+      film += (hash12(floor(vUv * vec2(960.0, 540.0)) + fract(uTime * 5.7) * 91.0) - 0.5) * 0.035;
+      d = mix(d, film, uFilm);
+      float fw = max(fwidth(raw), 1e-4);
+      float edgeLine = (1.0 - smoothstep(0.0, 1.5 * fw, abs(raw - 0.45))) * step(0.03, raw);
+      float flash = smoothstep(0.01, 0.2, raw) * (1.0 - smoothstep(0.25, 0.6, raw));
+      vec3 soft = mix(rc, vec3(1.0), 0.65);
       float ripple = 0.75 + 0.25 * sin(vUv.y * 90.0 - uTime * 3.0 + float(i));
-      d += rc * 0.035;
       col = mix(col, d, m);
-      col += rc * edge * (0.28 + 0.9 * uRim[i]) * ripple;
+      col += soft * (edgeLine * uCue * 0.13 + flash * uRim[i] * (0.14 + 0.1 * ripple));
     }
   }
   outColor = vec4(mix(live, col, uFade), 1.0);
@@ -188,12 +197,14 @@ export default {
     { gesture: 'swipe', text: 'Swipe up for echo trails, down to turn them off. Hold a palm to clear' },
   ],
   create(engine, ctx) {
+    MAX_DELAY_S = Math.max(0.5, (engine.history.layers - 3) / ((engine.motion && engine.motion.fps) || 25));
     const W = engine.size.w, H = engine.size.h;
     const params = [
-      { id: 'delay', label: 'Delay (s)', min: 0.2, max: MAX_DELAY_S, step: 0.05, value: 1.5 },
+      { id: 'delay', label: 'Delay (s)', min: 0.2, max: MAX_DELAY_S, step: 0.05, value: Math.min(1.5, MAX_DELAY_S) },
       { id: 'size', label: 'Brush', min: 20, max: 260, step: 1, value: 100 },
       { id: 'echo', label: 'Echo trails', min: 0, max: 1, step: 0.01, value: 0 },
       { id: 'trail', label: 'Trail (s)', min: 0.3, max: 1.8, step: 0.05, value: 1.0 },
+      { id: 'film', label: 'Film look', min: 0, max: 1, step: 0.01, value: 0.4 },
     ];
     const P = (id) => params.find((p) => p.id === id).value;
     const set = (id, v) => { const p = params.find((x) => x.id === id); p.value = clamp(v, p.min, p.max); };
@@ -202,7 +213,7 @@ export default {
     const slots = Array.from({ length: SLOTS }, (_, i) => ({ i, used: false, delay: 1, rank: -1, rimUntil: 0 }));
     let painting = null, clearing = 0, rankCounter = 0, pulse = 0, lastRadius = 50;
     let ownsRate = false;
-    let echoCur = 0, sizeAtTwohand = 100;
+    let echoCur = 0, sizeAtTwohand = 100, cue = 0;
 
     // global time
     const scrub = { on: false, target: 0, cur: 0, lastRoll: 0, wasPaused: false, seeking: false, lastSeek: -1, alpha: 0, hand: { x: 0.5, y: 0.5 } };
@@ -388,6 +399,8 @@ export default {
         const t = now();
         let fade = 1;
         if (clearing) { fade = Math.max(0, 1 - (t - clearing) / CLEAR_S); fade = ease(fade); }
+        cue += ((engine.activeToolId === 'timewarp' ? 1 : 0) - cue) * Math.min(1, c.dt * 6);
+        if (cue < 0.002) cue = 0;
         const k = fps();
         const fi = engine.motion.frameIndex;
         const u = {
@@ -398,6 +411,7 @@ export default {
           uRim: slots.map((s) => (s.used ? ease(clamp((s.rimUntil - t) / 0.9, 0, 1)) : 0)),
           uHue: slots.map((s) => delayHue(s.delay)),
           uFade: fade,
+          uCue: cue, uFilm: P('film'),
           uEcho: echoCur, uDecay: 0.8, uTrail: P('trail') * k, uTime: t,
         };
         for (let i = 0; i < SLOTS; i++) {
@@ -435,14 +449,14 @@ export default {
         if (!p || !p.present || scrub.on || speed.active) return;
         const d = painting ? painting.delay : pickDelay({ source: p.source, z: p.z });
         const hue = delayHue(d);
-        const hc = hsv(hue, 0.55, 1);
+        const hc = hsv(hue, 0.32, 1);
         const r = painting ? lastRadius : brushRadius({ source: p.source, z: p.z }, P('size'));
         pulse = Math.max(0, pulse - c.dt * 2.2);
-        drawBrushCursor(c, p, r, { color: hc, fill: painting ? 1 : 0, alpha: 0.95, pulse: pulse > 0 ? 1 - pulse : 0 });
+        drawBrushCursor(c, p, r, { color: hc, fill: painting ? 0.5 : 0, alpha: 0.85, pulse: pulse > 0 ? 1 - pulse : 0 });
         // delay arc around the brush: how far back this stroke reaches
         c.draw(c.program(DIAL_FS), {
           uP: [p.x, 1 - p.y], uVideo: [W, H], uR: r + 12, uFrac: d / MAX_DELAY_S, uTicks: 4,
-          uHue: hue, uAlpha: 0.9, uHead: 1, uSweep: 1,
+          uHue: hue, uAlpha: 0.55, uHead: 1, uSweep: 1,
         }, c.output, { blend: 'alpha' });
       },
       onClip() { ringFrame.fill(-1); finishClear(); },

@@ -16,6 +16,8 @@ const PALM_HOLD_S = 0.8, FIST_HOLD_S = 0.6;
 const SWIPE_SPEED = 1.5;                   // video widths per second
 const SWIPE_DIST = 0.22;
 const SWIPE_COOLDOWN = 700;
+const ARM_HOLD_S = 0.5;                    // arming: pinch held this long while disarmed
+const DISARM_FIST_S = 1.0;                 // disarming: one fist held this long (the other hand not a fist)
 
 class OneEuro {
   constructor(minCutoff = 1.4, beta = 0.04, dCutoff = 1.0) { Object.assign(this, { minCutoff, beta, dCutoff, x: null, dx: 0, t: 0 }); }
@@ -64,7 +66,21 @@ export function createInput(engine, opts = {}) {
   const state = {
     hands: all, primary: mouse, mode: 'mouse', status: 'off', delegate: null, cameraVideo: null,
     detectHz: 0, lastError: null,
+    // Arming (live camera mode, so talking with your hands doesn't trigger effects). Off by default.
+    //   requireArm: hands do nothing until a pinch is held ARM_HOLD_S (then release and pinch again to act);
+    //   one fist held DISARM_FIST_S disarms; autoDisarmMs disarms after that long without a hand action.
+    //   pinchConfirmMs: a pinch must last this long before it becomes a pointer 'down'.
+    // Mouse/touch are never gated. engine 'arm' event: {armed, reason: 'pinch'|'fist'|'idle'|'api'}.
+    requireArm: false, armed: true, pinchConfirmMs: 0, autoDisarmMs: 0,
   };
+  let lastActivity = performance.now();
+  function setArmed(b, reason = 'api') {
+    b = !!b; lastActivity = performance.now();
+    if (b === state.armed) return;
+    state.armed = b;
+    if (!b) cancel();
+    engine.emit('arm', { armed: b, reason });
+  }
 
   // ------------------------------------------------------------------ pointer routing
   let owner = null;           // hand currently "down" (pinching) and driving the tool
@@ -79,7 +95,7 @@ export function createInput(engine, opts = {}) {
     };
     engine._dispatchPointer(e);
   }
-  function gesture(e) { engine._dispatchGesture({ t: performance.now(), ...e }); }
+  function gesture(e) { if (e.source === 'hand' && e.type !== 'roll') lastActivity = performance.now(); engine._dispatchGesture({ t: performance.now(), ...e }); }
 
   function choosePrimary() {
     if (owner) return owner;
@@ -134,23 +150,28 @@ export function createInput(engine, opts = {}) {
     });
   }
 
-  function start({ onProgress } = {}) {
+  function start({ onProgress, video: extVideo } = {}) {
     if (onProgress) { progressFns.add(onProgress); onProgress(...lastProgress); }
     if (startPromise) return startPromise;
     startPromise = (async () => {
       state.status = 'starting';
       engine.emit('camera', { status: 'starting' });
       try {
-        if (!navigator.mediaDevices?.getUserMedia) throw Object.assign(new Error('Camera API not available'), { name: 'NotSupportedError' });
-        progress(0.05, 'Asking for the camera');
-        const camP = navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30 } }, audio: false });
         const visionP = import(VISION);
-        camStream = await camP;
+        if (extVideo) {
+          // live camera mode: track hands on the engine's own camera video (no second stream)
+          camVideo = extVideo; camStream = null;
+        } else {
+          if (!navigator.mediaDevices?.getUserMedia) throw Object.assign(new Error('Camera API not available'), { name: 'NotSupportedError' });
+          progress(0.05, 'Asking for the camera');
+          const camP = navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30 } }, audio: false });
+          camStream = await camP;
+          camVideo = document.createElement('video');
+          camVideo.muted = true; camVideo.playsInline = true; camVideo.setAttribute('playsinline', '');
+          camVideo.srcObject = camStream;
+          await camVideo.play().catch(() => {});
+        }
         progress(0.3, 'Camera on — loading the hand model');
-        camVideo = document.createElement('video');
-        camVideo.muted = true; camVideo.playsInline = true; camVideo.setAttribute('playsinline', '');
-        camVideo.srcObject = camStream;
-        await camVideo.play().catch(() => {});
         state.cameraVideo = camVideo;
         const vision = await visionP;
         progress(0.45, 'Loading the hand model');
@@ -242,6 +263,7 @@ export function createInput(engine, opts = {}) {
 
   // camera-normalised (raw, unmirrored) -> video space
   function camToVideo(lx, ly) {
+    if (engine.source === 'camera') return engine.cameraToVideo(lx, ly);   // 1:1: the pinch lands on your fingers
     const mx = 1 - lx;
     const nx = (mx - REACH) / (1 - 2 * REACH), ny = (ly - REACH) / (1 - 2 * REACH);
     return engine.canvasToVideo(nx, ny);
@@ -338,8 +360,36 @@ export function createInput(engine, opts = {}) {
     // release blocks
     for (const h of [...ownerBlocked]) if (!h.pinch || !h.present) ownerBlocked.delete(h);
 
+    // pinch timers + arming
+    for (const h of hands) {
+      const f = filt[h.id];
+      f.pinchT = h.present && h.pinch ? (f.pinchT || 0) + dt : 0;
+      h.armHold = state.requireArm && !state.armed ? clamp(f.pinchT / ARM_HOLD_S, 0, 1) : 0;
+    }
+    if (state.requireArm && !state.armed) {
+      for (const h of ps) {
+        if (h.armHold >= 1) { ownerBlocked.add(h); setArmed(true, 'pinch'); break; }
+      }
+    }
+    if (state.requireArm && !state.armed) {
+      if (owner && owner.source === 'hand') { pointerEvent('up', owner, { cancelled: true }); owner = null; }
+      if (twohand && twohand.src === 'hand') twohandEnd();
+      state.primary = choosePrimary();
+      const p0 = state.primary;
+      if (p0 && p0.source === 'hand' && p0.present) pointerEvent('hover', p0, { disarmed: true });
+      for (const h of ps) { const f = filt[h.id]; f.palmT = 0; f.fistT = 0; h.palmHold = 0; h.fistHold = 0; f.swipeHist.length = 0; }
+      engine.emit('hands', all);
+      return;
+    }
+    if (state.requireArm && state.autoDisarmMs > 0 && !owner && !twohand && t - lastActivity > state.autoDisarmMs) {
+      setArmed(false, 'idle');
+      engine.emit('hands', all);
+      return;
+    }
+    const confirmed = (h) => (filt[h.id].pinchT || 0) * 1000 >= state.pinchConfirmMs;
+
     // two-hand
-    if (pinched.length === 2) {
+    if (pinched.length === 2 && pinched.every(confirmed)) {
       if (owner && owner.source === 'hand') { pointerEvent('up', owner, { cancelled: true }); owner = null; }
       ownerBlocked.add(hands[0]); ownerBlocked.add(hands[1]);
       twohandUpdate(hands[0], hands[1], 'hand');
@@ -349,11 +399,11 @@ export function createInput(engine, opts = {}) {
     if (!twohand || twohand.src !== 'hand') {
       if (owner && owner.source === 'hand') {
         if (!owner.present || !owner.pinch) { pointerEvent('up', owner); owner = null; }
-        else pointerEvent('move', owner);
+        else { pointerEvent('move', owner); lastActivity = t; }
       }
       if (!owner) {
-        const cand = pinched.find((h) => !ownerBlocked.has(h));
-        if (cand && !(mouse.pinch)) { owner = cand; state.primary = cand; pointerEvent('down', cand); }
+        const cand = pinched.find((h) => !ownerBlocked.has(h) && confirmed(h));
+        if (cand && !(mouse.pinch)) { owner = cand; state.primary = cand; lastActivity = t; pointerEvent('down', cand); }
       }
     }
     state.primary = choosePrimary();
@@ -372,8 +422,10 @@ export function createInput(engine, opts = {}) {
       // fist hold
       f.fistT = h.fist ? f.fistT + dt : 0;
       h.fistHold = clamp(f.fistT / FIST_HOLD_S, 0, 1);
-      if (f.fistT >= FIST_HOLD_S && !f.fistFired) { f.fistFired = true; gesture({ type: 'fist-hold', hand: h.id, x: h.x, y: h.y, source: 'hand' }); }
-      if (!h.fist) f.fistFired = false;
+      const bothFists = ps.length === 2 && ps.every((q) => q.fist);
+      if (f.fistT >= FIST_HOLD_S && !f.fistFired) { f.fistFired = true; gesture({ type: 'fist-hold', hand: h.id, x: h.x, y: h.y, source: 'hand', both: bothFists }); }
+      if (!h.fist) { f.fistFired = false; f.disarmFired = false; }
+      if (state.requireArm && !bothFists && f.fistT >= DISARM_FIST_S && !f.disarmFired) { f.disarmFired = true; setArmed(false, 'fist'); }
       // roll while open
       if (h.palmOpen && Math.abs(h._rollDelta || 0) > 0.004) gesture({ type: 'roll', delta: h._rollDelta, angle: h.roll, hand: h.id, x: h.x, y: h.y, source: 'hand' });
       // swipe (open hand, fast)
@@ -534,7 +586,7 @@ export function createInput(engine, opts = {}) {
     window.removeEventListener('keyup', onKeyShift);
   }
 
-  Object.assign(state, { start, stop, tick, cancel, destroy, mouse, handsOnly: hands });
+  Object.assign(state, { start, stop, tick, cancel, destroy, mouse, handsOnly: hands, setArmed });
   // testing / replay hook: feed a HandLandmarker result {landmarks, handednesses} at time t (ms)
   state._ingest = (res, t = performance.now()) => ingest(res, t);
   Object.defineProperty(state, 'pointerDown', { get: () => !!owner, enumerable: true });

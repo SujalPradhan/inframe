@@ -5,6 +5,7 @@ import {
   createTextureArray, loadImage, mat3, canRenderHalfFloat,
 } from './gl.js';
 import { createInput } from './input.js';
+import { createSegmenter } from './segment.js';
 
 const W = 960, H = 540;
 
@@ -59,6 +60,104 @@ void main() {
   vec3 d = f - p.rgb;
   vec3 s = sign(d) * min(abs(d), vec3(uStep));
   outColor = vec4(p.rgb + s, 1.0);
+}`;
+
+// ---- live camera mode
+// camera -> engine frame: cover-crop to 16:9 and (optionally) mirror into selfie space
+const CAM_FS = `
+uniform sampler2D uCam;
+uniform vec4 uCrop;      // x0, y0, w, h of the visible part, camera top-left uv
+uniform float uMirror;
+void main() {
+  float x = uMirror > 0.5 ? 1.0 - vUv.x : vUv.x;
+  vec2 c = uCrop.xy + vec2(x, 1.0 - vUv.y) * uCrop.zw;
+  outColor = vec4(texture(uCam, c).rgb, 1.0);
+}`;
+
+// low-res person confidence -> full-res mask, colour-guided (joint bilateral) so edges follow the image
+const PERSON_FS = `
+uniform sampler2D uMask;     // R8, row 0 = top, engine space
+uniform sampler2D uFrame;
+uniform vec2 uMaskTexel;
+uniform float uReady;
+void main() {
+  if (uReady < 0.5) { outColor = vec4(0.0); return; }
+  vec2 mu = vec2(vUv.x, 1.0 - vUv.y);
+  vec3 c0 = texture(uFrame, vUv).rgb;
+  float acc = 0.0, ws = 0.0;
+  for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) {
+    vec2 o = vec2(float(i), float(j)) * uMaskTexel;
+    float m = texture(uMask, mu + o).r;
+    vec3 c = texture(uFrame, vUv + vec2(o.x, -o.y)).rgb;
+    vec3 dc = c - c0;
+    float w = exp(-dot(dc, dc) * 30.0) / (1.0 + float(i * i + j * j));
+    acc += m * w; ws += w;
+  }
+  float m = smoothstep(0.28, 0.72, acc / max(ws, 1e-4));
+  outColor = vec4(m, 0.0, 0.0, 1.0);
+}`;
+
+// 2-layer stand-in depth: the room far (floor a little nearer toward the bottom), the person near
+const DEPTH_LIVE_FS = `
+uniform sampler2D uPerson;
+void main() {
+  float p = texture(uPerson, vUv).r;
+  float room = 0.08 + 0.30 * pow(1.0 - vUv.y, 2.0);
+  float body = 0.80 + 0.08 * (1.0 - abs(vUv.x - 0.5) * 2.0);
+  outColor = vec4(vec3(mix(room, body, p)), 1.0);
+}`;
+
+// live background plate: wherever nobody is in the way, follow the camera; alpha = coverage
+// (1 = this pixel of the room has been seen without a person in front of it)
+const PLATE_LIVE_FS = `
+uniform sampler2D uPrev, uFrame, uPerson, uHands;
+uniform vec2 uTexel;
+uniform float uFirst;
+void main() {
+  float p = texture(uPerson, vUv).r;
+  for (int k = 0; k < 8; k++) {           // dilate: never learn the halo around the person
+    float a = float(k) * 0.785398;
+    vec2 d = vec2(cos(a), sin(a)) * uTexel;
+    p = max(p, texture(uPerson, vUv + d * 12.0).r);
+    p = max(p, texture(uPerson, vUv + d * 26.0).r * 0.8);
+  }
+  p = max(p, texture(uHands, vUv).r);
+  float bg = 1.0 - smoothstep(0.04, 0.3, p);
+  vec3 f = texture(uFrame, vUv).rgb;
+  vec4 prev = texture(uPrev, vUv);
+  if (uFirst > 0.5) { outColor = vec4(f, bg); return; }
+  float k = bg * mix(1.0, 0.1, step(0.5, prev.a));   // unseen: take it now; seen: ease (exposure drift)
+  outColor = vec4(mix(prev.rgb, f, k), max(prev.a, bg));
+}`;
+
+// hand mask from landmarks (capsules along the bones), video px space
+const HANDS_FS = `
+uniform vec2 uPts[42];
+uniform float uOn[2];
+uniform float uRad[2];
+const int BONES[46] = int[46](0,1, 1,2, 2,3, 3,4, 0,5, 5,6, 6,7, 7,8, 9,10, 10,11, 11,12, 13,14, 14,15, 15,16,
+  0,17, 17,18, 18,19, 19,20, 5,9, 9,13, 13,17, 0,9, 0,13);
+float sdSeg(vec2 p, vec2 a, vec2 b) { vec2 pa = p - a, ba = b - a; float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0.0, 1.0); return length(pa - ba * h); }
+void main() {
+  vec2 q = vec2(vUv.x, 1.0 - vUv.y) * vec2(960.0, 540.0);
+  float m = 0.0;
+  for (int h = 0; h < 2; h++) {
+    if (uOn[h] < 0.5) continue;
+    float d = 1e9;
+    for (int b = 0; b < 23; b++) d = min(d, sdSeg(q, uPts[h * 21 + BONES[b * 2]], uPts[h * 21 + BONES[b * 2 + 1]]));
+    m = max(m, 1.0 - smoothstep(uRad[h] * 0.55, uRad[h], d));
+  }
+  outColor = vec4(m, 0.0, 0.0, 1.0);
+}`;
+
+// plate coverage summary (16x9), read back a couple of times per second
+const COVER_FS = `
+uniform sampler2D uPlate;
+void main() {
+  vec2 cell = vec2(1.0 / 16.0, 1.0 / 9.0), o = floor(vUv / cell) * cell;
+  float s = 0.0;
+  for (int j = 0; j < 4; j++) for (int i = 0; i < 4; i++) s += texture(uPlate, o + (vec2(i, j) + 0.5) / 4.0 * cell).a;
+  outColor = vec4(s / 16.0, 0.0, 0.0, 1.0);
 }`;
 
 const PRESENT_FS = `
@@ -138,6 +237,26 @@ export async function createEngine(canvas, opts = {}) {
   const histFbo = gl.createFramebuffer();
   let histHead = histN - 1, histCount = 0;
 
+  // ---- live camera state (source 'camera')
+  const personT = createTarget(gl, W, H, { format: 'r8' });
+  const handsT = createTarget(gl, W / 2, H / 2, { format: 'r8' });
+  const coverT = createTarget(gl, 16, 9, { format: 'rgba8' });
+  const maskTex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, maskTex);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, 1, 1, 0, gl.RED, gl.UNSIGNED_BYTE, new Uint8Array([0]));
+  const cam = {
+    stream: null, ownsStream: false, mirror: true, crop: [0, 0, 1, 1], seg: null, segP: null,
+    segCanvas: null, segCtx: null, maskVersion: -1, maskW: 1, maskH: 1, lastSegT: 0, segHz: 30,
+    coverage: 0, lastCoverT: 0, handPts: new Float32Array(84), handsOn: false,
+  };
+  let source = 'clip';
+  // clean output stream (no overlays) for virtual cameras
+  const out = { canvas: null, ctx: null, stream: null, mirrored: false };
+
   // ---- plate state
   const plate = {
     mode: 'none',          // 'keys' | 'static' | 'running' | 'none'
@@ -194,9 +313,12 @@ export async function createEngine(canvas, opts = {}) {
   let dpr = 1, rect = { x: 0, y: 0, w: W, h: H }; // video rect inside the drawing buffer (px, GL origin bottom-left)
   let cssRect = { left: 0, top: 0, width: 1, height: 1 };
   function layout() {
-    const r = canvas.getBoundingClientRect();
+    let r = canvas.getBoundingClientRect();
+    // a detached / hidden canvas (e.g. running headless inside a call page) renders at video size
+    const headless = r.width < 2 || r.height < 2;
+    if (headless) r = { left: 0, top: 0, width: W, height: H };
     cssRect = r;
-    dpr = Math.min(quality === 'low' ? Math.min(1, o.maxDpr) : o.maxDpr, window.devicePixelRatio || 1);
+    dpr = headless ? 1 : Math.min(quality === 'low' ? Math.min(1, o.maxDpr) : o.maxDpr, window.devicePixelRatio || 1);
     const bw = Math.max(1, Math.round(r.width * dpr)), bh = Math.max(1, Math.round(r.height * dpr));
     if (canvas.width !== bw || canvas.height !== bh) { canvas.width = bw; canvas.height = bh; }
     const va = W / H, ca = bw / bh;
@@ -265,6 +387,7 @@ export async function createEngine(canvas, opts = {}) {
     const w = target ? target.w : W, h = target ? target.h : H;
     return {
       uFrame: frameT.tex, uDepth: depthT.tex, uPlate: plate.tex, uHistory: { array: history.tex },
+      uPerson: personT.tex, uHands: handsT.tex, uLive: source === 'camera' ? 1 : 0,
       uInput: currentInput, uTime: (performance.now() - t0) / 1000, uResolution: [w, h], uAspect: w / h,
       uHistoryCount: histCount, uHistoryHead: histHead, uHistorySize: histN, uVideoTime: video.currentTime || 0,
     };
@@ -304,10 +427,15 @@ export async function createEngine(canvas, opts = {}) {
     try {
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, video);
     } catch (e) { console.warn('[engine] video upload failed', e); return false; }
-    const vh = video.videoHeight || 1080;
-    const split = program(SPLIT_FS);
-    draw(split, { uStacked: stackedTex, uHalfTexel: 0.5 / vh, uMode: 0 }, frameT);
-    draw(split, { uStacked: stackedTex, uHalfTexel: 0.5 / vh, uMode: 1 }, depthT);
+    if (source === 'camera') {
+      draw(program(CAM_FS), { uCam: stackedTex, uCrop: cam.crop, uMirror: cam.mirror ? 1 : 0 }, frameT);
+      updateLiveMasks();
+    } else {
+      const vh = video.videoHeight || 1080;
+      const split = program(SPLIT_FS);
+      draw(split, { uStacked: stackedTex, uHalfTexel: 0.5 / vh, uMode: 0 }, frameT);
+      draw(split, { uStacked: stackedTex, uHalfTexel: 0.5 / vh, uMode: 1 }, depthT);
+    }
     // history ring
     histHead = (histHead + 1) % histN;
     histCount = Math.min(histN, histCount + 1);
@@ -323,7 +451,80 @@ export async function createEngine(canvas, opts = {}) {
     return true;
   }
 
+  // camera mode: person mask (segmentation), stand-in depth, hand mask
+  function updateLiveMasks() {
+    const now = performance.now();
+    const seg = cam.seg;
+    if (seg && now - cam.lastSegT >= 1000 / cam.segHz - 4) {
+      cam.lastSegT = now;
+      // feed the segmenter a small copy that is already cropped + mirrored into engine space
+      const sw = 256, sh = 144;
+      if (!cam.segCanvas) {
+        cam.segCanvas = document.createElement('canvas');
+        cam.segCanvas.width = sw; cam.segCanvas.height = sh;
+        cam.segCtx = cam.segCanvas.getContext('2d', { alpha: false, willReadFrequently: false });
+      }
+      const g = cam.segCtx, vw = video.videoWidth, vh = video.videoHeight;
+      const [cx, cy, cw, ch] = cam.crop;
+      g.setTransform(cam.mirror ? -1 : 1, 0, 0, 1, cam.mirror ? sw : 0, 0);
+      try { g.drawImage(video, cx * vw, cy * vh, cw * vw, ch * vh, 0, 0, sw, sh); } catch {}
+      g.setTransform(1, 0, 0, 1, 0, 0);
+      const m = seg.segment(cam.segCanvas, now);
+      if (m.ready && m.version !== cam.maskVersion) {
+        cam.maskVersion = m.version;
+        gl.bindTexture(gl.TEXTURE_2D, maskTex);
+        gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, m.width, m.height, 0, gl.RED, gl.UNSIGNED_BYTE, m.data);
+        gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+        cam.maskW = m.width; cam.maskH = m.height;
+      }
+    }
+    const ready = cam.maskVersion >= 0;
+    draw(program(PERSON_FS), { uMask: maskTex, uFrame: frameT.tex, uMaskTexel: [1 / cam.maskW, 1 / cam.maskH], uReady: ready ? 1 : 0 }, personT);
+    draw(program(DEPTH_LIVE_FS), { uPerson: personT.tex }, depthT);
+  }
+
+  // hand mask from the latest landmarks (runs every rendered frame in camera mode)
+  function updateHandMask() {
+    const hs = input.handsOnly || [];
+    const on = [0, 0], rad = [0, 0];
+    let any = false;
+    for (let i = 0; i < 2; i++) {
+      const h = hs[i];
+      if (!h || !h.present || !h.landmarks || h.landmarks.length < 21) continue;
+      const L = h.landmarks;
+      for (let k = 0; k < 21; k++) { cam.handPts[(i * 21 + k) * 2] = L[k].x * W; cam.handPts[(i * 21 + k) * 2 + 1] = L[k].y * H; }
+      const palm = Math.hypot((L[9].x - L[0].x) * W, (L[9].y - L[0].y) * H);
+      on[i] = 1; rad[i] = Math.max(10, palm * 0.32); any = true;
+    }
+    if (!any) { if (cam.handsOn) { handsT.clear([0, 0, 0, 1]); cam.handsOn = false; } return; }
+    cam.handsOn = true;
+    draw(program(HANDS_FS), { uPts: cam.handPts, uOn: on, uRad: rad }, handsT);
+  }
+
+  function readCoverage(now) {
+    if (now - cam.lastCoverT < 500) return;
+    cam.lastCoverT = now;
+    draw(program(COVER_FS), { uPlate: plate.tex }, coverT);
+    const px = new Uint8Array(16 * 9 * 4);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, coverT.fbo);
+    gl.readPixels(0, 0, 16, 9, gl.RGBA, gl.UNSIGNED_BYTE, px);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    let s = 0;
+    for (let i = 0; i < 144; i++) s += px[i * 4];
+    cam.coverage = s / (144 * 255);
+    cam.coverageGrid = px;
+  }
+
+  function cameraToVideo(lx, ly) {
+    const [cx, cy, cw, ch] = cam.crop;
+    const x = (lx - cx) / cw, y = (ly - cy) / ch;
+    return [cam.mirror ? 1 - x : x, y];
+  }
+
   function currentFrameIndex() {
+    if (source === 'camera') return engine.frameId;
     const t = hasRVFC && mediaTime ? mediaTime : video.currentTime;
     return Math.max(0, Math.min((motion.frames || 1) - 1, Math.floor(t * motion.fps + 1e-3)));
   }
@@ -341,6 +542,14 @@ export async function createEngine(canvas, opts = {}) {
         uKeys: { array: k.tex }, uM0: motion.matrix(f, kf[i0]), uM1: motion.matrix(f, kf[i1]),
         uL0: i0, uL1: i1, uMix: mix, uFrame: frameT.tex,
       }, plateA);
+      plate.tex = plateA.tex;
+    } else if (plate.mode === 'live') {
+      draw(program(PLATE_LIVE_FS), {
+        uPrev: plateA.tex, uFrame: frameT.tex, uPerson: personT.tex, uHands: handsT.tex,
+        uTexel: [1 / W, 1 / H], uFirst: plate.runningFirst ? 1 : 0,
+      }, plateB);
+      plate.runningFirst = false;
+      [plateA, plateB] = [plateB, plateA];
       plate.tex = plateA.tex;
     } else if (plate.mode === 'running') {
       draw(program(PLATE_RUNNING_FS), { uPrev: plateA.tex, uFrame: frameT.tex, uStep: 2.5 / 255, uFirst: plate.runningFirst ? 1 : 0 }, plateB);
@@ -370,6 +579,7 @@ export async function createEngine(canvas, opts = {}) {
     if (!running) return;
 
     input.tick(now);
+    if (source === 'camera') updateHandMask();
 
     if (clipReady) {
       // new video frame?
@@ -379,7 +589,8 @@ export async function createEngine(canvas, opts = {}) {
         newFrame = false; lastVideoTime = video.currentTime;
         if (uploadVideoFrame()) {
           motion.frameIndex = currentFrameIndex();
-          updatePlate();
+          if (source !== 'camera' || cam.maskVersion >= 0 || !cam.wantSeg) updatePlate();
+          if (source === 'camera') readCoverage(now);
         }
       }
     }
@@ -413,6 +624,15 @@ export async function createEngine(canvas, opts = {}) {
     gl.clear(gl.COLOR_BUFFER_BIT);
     currentInput = src;
     draw(program(PRESENT_FS), { uSrc: src }, screen, { blend: 'none' });
+
+    // clean output (before any overlay): copy the video rect into the output canvas
+    if (out.ctx) {
+      const g = out.ctx, bh = canvas.height, top = bh - (rect.y + rect.h);
+      const flip = source === 'camera' && cam.mirror !== out.mirrored;
+      g.setTransform(flip ? -1 : 1, 0, 0, 1, flip ? W : 0, 0);
+      try { g.drawImage(canvas, rect.x, top, rect.w, rect.h, 0, 0, W, H); } catch {}
+      g.setTransform(1, 0, 0, 1, 0, 0);
+    }
 
     if (snapshotWaiters.length) {
       const waiters = snapshotWaiters; snapshotWaiters = [];
@@ -466,7 +686,7 @@ export async function createEngine(canvas, opts = {}) {
   // ---------------------------------------------------------------- public API
   const engine = {
     gl, canvas, size: { w: W, h: H }, video,
-    tex: { frame: frameT.tex, depth: depthT.tex, plate: plate.tex, history: history.tex },
+    tex: { frame: frameT.tex, depth: depthT.tex, plate: plate.tex, history: history.tex, person: personT.tex, hands: handsT.tex },
     history: { width: histW, height: histH, layers: histN, get head() { return histHead; }, get count() { return histCount; } },
     motion,
     frameId: 0,
@@ -503,8 +723,114 @@ export async function createEngine(canvas, opts = {}) {
 
     on: ev.on, off: ev.off, emit: ev.emit,
 
+    // ------------------------------------------------------------ live camera mode
+    /** 'clip' | 'camera' */
+    get source() { return source; },
+    /** 0..1: share of the room the live plate has seen without a person in front of it */
+    get plateCoverage() { return cam.coverage; },
+    /** 16x9 coverage cells (RGBA8, R = coverage, GL row order: row 0 = bottom) or null */
+    get coverageGrid() { return cam.coverageGrid || null; },
+    get cameraMirrored() { return cam.mirror; },
+    get segmenter() { return cam.seg; },
+    /** camera-normalised (raw, 0..1 top-left) -> engine video space (used by input in camera mode) */
+    cameraToVideo,
+
+    /**
+     * Use the webcam as the video. opts: stream (MediaStream to use instead of opening the camera),
+     * deviceId, width=1280, height=720, fps=30, mirror=true (engine space = selfie view),
+     * segment=true (person mask via MediaPipe), hands=true (start hand tracking on the same video).
+     * Resolves once the first camera frame is on the GPU; segmentation/hands finish loading in the background
+     * (engine 'camera' events report progress; `engine.ready` resolves when everything is up).
+     */
+    async loadCamera(copts = {}) {
+      const c = { width: 1280, height: 720, fps: 30, mirror: true, segment: true, hands: true, ...copts };
+      clipReady = false;
+      if (rvfcHandle && hasRVFC) { try { video.cancelVideoFrameCallback(rvfcHandle); } catch {} }
+      let stream = c.stream;
+      if (!stream) {
+        engine.emit('camera', { status: 'starting' });
+        const gum = c.getUserMedia || navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+        try {
+          stream = await gum({
+            video: { deviceId: c.deviceId ? { exact: c.deviceId } : undefined, width: { ideal: c.width }, height: { ideal: c.height }, frameRate: { ideal: c.fps } },
+            audio: false,
+          });
+        } catch (e) {
+          engine.emit('camera', { status: e && (e.name === 'NotAllowedError' || e.name === 'SecurityError') ? 'denied' : 'error', error: e });
+          throw e;
+        }
+      }
+      if (cam.stream && cam.ownsStream && cam.stream !== stream) cam.stream.getTracks().forEach((t) => t.stop());
+      cam.stream = stream; cam.ownsStream = !c.stream; cam.mirror = !!c.mirror;
+      cam.wantSeg = !!c.segment;
+      source = 'camera';
+      video.loop = false;
+      video.removeAttribute('src');
+      video.srcObject = stream;
+      await new Promise((res) => {
+        if (video.readyState >= 2 && video.videoWidth) return res();
+        const t = setTimeout(res, 4000);
+        video.addEventListener('loadeddata', () => { clearTimeout(t); res(); }, { once: true });
+      });
+      await video.play().catch(() => {});
+      const vw = video.videoWidth || 1280, vh = video.videoHeight || 720, ca = vw / vh, va = W / H;
+      cam.crop = ca > va ? [(1 - va / ca) / 2, 0, va / ca, 1] : [0, (1 - ca / va) / 2, 1, ca / va];
+      if (hasRVFC) rvfcHandle = video.requestVideoFrameCallback(onVideoFrame);
+      // reset per-source state
+      histCount = 0; histHead = histN - 1;
+      motion.available = false; motion.mats = null; motion.frames = 0; motion.fps = 30;
+      plate.mode = 'live'; plate.runningFirst = true;
+      cam.maskVersion = -1; cam.coverage = 0; cam.coverageGrid = null;
+      personT.clear([0, 0, 0, 1]); handsT.clear([0, 0, 0, 1]);
+      newFrame = false;
+      uploadVideoFrame();
+      motion.frameIndex = engine.frameId;
+      engine.tex.plate = plate.tex;
+      const entry = { id: 'camera', title: 'You', live: true, width: W, height: H };
+      engine.clip = entry;
+      clipReady = true;
+      for (const t of tools) { try { t.instance.onClip?.(entry); } catch (e) { console.warn(e); } }
+      ev.emit('clip', entry);
+      // background: segmentation + hands (share one vision bundle / fileset)
+      const segP = c.segment && !cam.seg ? createSegmenter({ smoothing: 0.5 }).then((s) => { cam.seg = s; ev.emit('camera', { status: 'segmenter', delegate: s.delegate }); return s; })
+        .catch((e) => { console.warn('[engine] segmentation unavailable', e); cam.wantSeg = false; ev.emit('camera', { status: 'segmenter-error', error: e }); return null; }) : Promise.resolve(cam.seg);
+      const handsP = c.hands ? input.start({ video, onProgress: c.onProgress }).catch((e) => { console.warn('[engine] hands unavailable', e); return null; }) : Promise.resolve(null);
+      engine.ready = Promise.all([segP, handsP]).then(() => engine);
+      return entry;
+    },
+    ready: Promise.resolve(null),
+
+    /** Stop the camera (if the engine opened it) and leave camera mode. */
+    stopCamera() {
+      if (source !== 'camera') return;
+      input.stop();
+      if (cam.stream && cam.ownsStream) cam.stream.getTracks().forEach((t) => t.stop());
+      cam.stream = null;
+      video.srcObject = null;
+      source = 'clip'; clipReady = false;
+    },
+
+    /**
+     * Clean MediaStream of the chain output (no overlays / HUD), 960x540. In camera mode the output is the
+     * true camera view (unmirrored, like a normal webcam) unless mirrored: true. Call again to change mirroring.
+     */
+    outputStream({ fps = 30, mirrored = false } = {}) {
+      out.mirrored = !!mirrored;
+      if (!out.canvas) {
+        out.canvas = document.createElement('canvas');
+        out.canvas.width = W; out.canvas.height = H;
+        out.ctx = out.canvas.getContext('2d', { alpha: false });
+        out.ctx.fillRect(0, 0, W, H);
+        out.stream = out.canvas.captureStream(fps);
+      }
+      return out.stream;
+    },
+    get outputCanvas() { return out.canvas; },
+
     async loadClip(entry) {
       if (typeof entry === 'string') entry = { id: entry, src: entry };
+      if (source === 'camera') engine.stopCamera();
+      source = 'clip'; video.loop = true;
       clipReady = false;
       const base = new URL(entry.src, location.href);
       const resolve = (p) => (p ? new URL(p, location.href).href : null);

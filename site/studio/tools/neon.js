@@ -40,6 +40,7 @@ const STAMP_DEPTH_FS = `
 ${GEOM}
 uniform sampler2D uDepth;
 uniform vec2 uCa, uCb;          // depth sample centres, current-frame GL uv
+uniform float uLive;            // camera mode: channel holds stroke life (1 = fresh) instead of depth
 float avgDepth(vec2 c) {
   float s = texture(uDepth, c).r * 2.0;
   for (int i = 0; i < 8; i++) {
@@ -50,7 +51,7 @@ float avgDepth(vec2 c) {
 }
 void main() {
   float h; float prof = tube(h);
-  float d = mix(avgDepth(uCa), avgDepth(uCb), h);
+  float d = uLive > 0.5 ? 1.0 : mix(avgDepth(uCa), avgDepth(uCb), h);
   outColor = vec4(prof > 0.05 ? d : 0.0, 0.0, 0.0, 1.0);
 }`;
 
@@ -63,6 +64,10 @@ void main() {
   outColor = vec4(1.0 - k);
 }`;
 
+const DECAY_FS = `
+uniform sampler2D uSrc; uniform float uStep;
+void main() { float v = texture(uSrc, vUv).r; outColor = vec4(v > 0.0 ? max(v - uStep, 0.0) : 0.0, 0.0, 0.0, 1.0); }`;
+
 const COPY_FS = `
 uniform sampler2D uSrc;
 void main() { outColor = texture(uSrc, vUv); }`;
@@ -70,16 +75,18 @@ void main() { outColor = texture(uSrc, vUv); }`;
 // tubes -> emissive radiance. a = stroke depth * brightness weight (premultiplied so blur keeps depth)
 const COMBINE_FS = `
 uniform sampler2D uTubeM, uDepM, uTubeL, uDepL;
-uniform float uFM, uFL;
+uniform float uFM, uFL, uLive;
 vec3 emit(vec4 t) {
   float body = smoothstep(0.0, 0.5, t.a);
   float core = smoothstep(0.8, 1.0, t.a) * 0.85;
   return mix(t.rgb * 1.35, vec3(1.0, 0.96, 0.92) * 1.25, core) * body;
 }
 void main() {
-  vec3 m = emit(texture(uTubeM, vUv)) * uFM;
-  vec3 l = emit(texture(uTubeL, vUv)) * uFL;
   float dm = texture(uDepM, vUv).r, dl = texture(uDepL, vUv).r;
+  float lifeM = uLive > 0.5 ? smoothstep(0.0, 0.6, dm) : 1.0;
+  vec3 m = emit(texture(uTubeM, vUv)) * uFM * lifeM;
+  vec3 l = emit(texture(uTubeL, vUv)) * uFL;
+  if (uLive > 0.5) { dm = 0.5; dl = 0.5; }
   float wm = max(m.r, max(m.g, m.b)), wl = max(l.r, max(l.g, l.b));
   vec3 e = max(m, l);
   outColor = vec4(e, (dm * wm + dl * wl) / max(wm + wl, 1e-4) * max(e.r, max(e.g, e.b)));
@@ -104,7 +111,8 @@ void main() {
 
 const COMPOSITE_FS = `
 #include common
-uniform sampler2D uInput, uDepth;
+uniform sampler2D uInput, uDepth, uPerson, uHands;
+uniform float uLive, uBreath;
 uniform sampler2D uComb, uGlowT, uBloomT;
 uniform mat3 uM;               // current uv -> stroke reference uv
 uniform float uTime, uGlow, uSpill, uDim, uHum;
@@ -137,6 +145,23 @@ void main() {
   float proxB = exp(-pow(dB / (dB > 0.0 ? 0.4 : 0.25), 2.0));
   float lum = luma(base);
 
+  if (uLive > 0.5) {
+    // Air neon: the light hangs in the room in front of you. No depth occlusion; the glow lights you and the
+    // room softly, and the live hand stays on top of the tubes.
+    float person = texture(uPerson, vUv).r;
+    float hand = smoothstep(0.1, 0.7, texture(uHands, vUv).r);
+    float lum2 = luma(base);
+    vec3 lit = base * (1.0 - 0.5 * uDim * (1.0 - 0.6 * person));
+    float rim = mix(0.5, 1.0, person);
+    lit += g.rgb * (0.12 + 0.9 * lum2) * rim * uSpill * 0.9;
+    lit += b.rgb * (0.10 + 0.8 * lum2) * rim * uSpill * 0.6;
+    lit += g.rgb * uGlow * 0.8 + b.rgb * uGlow * 0.5;      // air bloom
+    lit += c.rgb * uHum * uBreath * (0.7 + 0.3 * uGlow);
+    vec3 hl = max(lit - 0.8, 0.0);
+    lit = min(lit, vec3(0.8)) + 0.2 * (1.0 - exp(-hl * 3.5));
+    outColor = vec4(mix(lit, base, hand), 1.0);
+    return;
+  }
   vec3 col = base * (1.0 - 0.62 * uDim);
   col += g.rgb * proxG * (0.25 + 1.5 * lum) * uSpill * 1.3;
   col += b.rgb * proxB * (0.2 + 1.2 * lum) * uSpill * 0.7;
@@ -206,6 +231,8 @@ export default {
       { id: 'glow', label: 'Glow', min: 0.2, max: 2, step: 0.05, value: 1 },
       { id: 'spill', label: 'Light spill', min: 0, max: 2, step: 0.05, value: 1 },
       { id: 'dim', label: 'Moodiness', min: 0, max: 1, step: 0.05, value: 0.5 },
+      { id: 'fade', label: 'Fade (live)', min: 0, max: 1, step: 1, value: 0 },
+      { id: 'fadeS', label: 'Fade after (s)', min: 4, max: 60, step: 1, value: 20 },
     ];
     const P = (id) => params.find((p) => p.id === id).value;
     const now = () => performance.now() / 1000;
@@ -216,7 +243,8 @@ export default {
     let live = null;         // {end: time|null} stroke layer pending merge
     let clearing = 0;
     let dim = 0, hueIdx = 0, hueShift = 0, pulse = 0, lastR = 7;
-    let eraseLine = null;
+    let eraseLine = null, lastDecay = 0;
+    const isLive = () => engine.source === 'camera';
 
     function ensure() {
       if (T) return;
@@ -224,6 +252,7 @@ export default {
       T = {
         tubeM: ctx.target(W, H, { format: 'rgba8', ...o }), depM: ctx.target(W, H, { format: 'r8', ...o }),
         tubeL: ctx.target(W, H, { format: 'rgba8', ...o }), depL: ctx.target(W, H, { format: 'r8', ...o }),
+        tmp: ctx.target(W, H, { format: 'r8', ...o }),
         comb: ctx.target(W, H, { format: 'rgba16f', ...o }),
         qa: ctx.target(W / 4, H / 4, { format: 'rgba16f', ...o }), qb: ctx.target(W / 4, H / 4, { format: 'rgba16f', ...o }),
         ea: ctx.target(W / 8, H / 8, { format: 'rgba16f', ...o }), eb: ctx.target(W / 8, H / 8, { format: 'rgba16f', ...o }),
@@ -263,7 +292,7 @@ export default {
         uA: [a[0] / W, 1 - a[1] / H], uB: [b[0] / W, 1 - b[1] / H], uRA: rA, uRB: rB, uVideo: [W, H],
       };
       ctx.draw(ctx.program(STAMP_COL_FS), { ...g, uColA: hsv(hA, 1.0, 1), uColB: hsv(hB, 1.0, 1) }, T.tubeL, { blend: 'max', scissor: sc });
-      ctx.draw(ctx.program(STAMP_DEPTH_FS), { ...g, uDepth: engine.tex.depth, uCa: ca, uCb: cb }, T.depL, { blend: 'max', scissor: sc });
+      ctx.draw(ctx.program(STAMP_DEPTH_FS), { ...g, uDepth: engine.tex.depth, uCa: ca, uCb: cb, uLive: isLive() ? 1 : 0 }, T.depL, { blend: 'max', scissor: sc });
       dirty = true;
     }
 
@@ -293,7 +322,9 @@ export default {
 
     function addPoint(ev, final) {
       const s = stroke;
-      const [x, y] = toRef(ev.x, ev.y);
+      let [x, y] = toRef(ev.x, ev.y);
+      if (isLive() && !final && s.sm) { x = s.sm[0] + (x - s.sm[0]) * 0.55; y = s.sm[1] + (y - s.sm[1]) * 0.55; }
+      s.sm = [x, y];
       const last = s.pts[s.pts.length - 1];
       if (!final && last && Math.hypot(x - last.x, y - last.y) < 2.5) return;
       const hand = engine.input.primary;
@@ -363,12 +394,13 @@ export default {
     }
 
     // ---- glow chain ---------------------------------------------------------------------------
-    function buildGlow(fM, fL) {
-      ctx.draw(ctx.program(COMBINE_FS), { uTubeM: T.tubeM.tex, uDepM: T.depM.tex, uTubeL: T.tubeL.tex, uDepL: T.depL.tex, uFM: fM, uFL: fL }, T.comb);
+    function buildGlow(fM, fL, live) {
+      ctx.draw(ctx.program(COMBINE_FS), { uTubeM: T.tubeM.tex, uDepM: T.depM.tex, uTubeL: T.tubeL.tex, uDepL: T.depL.tex, uFM: fM, uFL: fL, uLive: live ? 1 : 0 }, T.comb);
       const down = ctx.program(DOWN_FS), blur = ctx.program(BLUR_FS);
       ctx.draw(down, { uSrc: T.comb.tex, uTexel: [1 / W, 1 / H] }, T.qa);
       ctx.draw(blur, { uSrc: T.qa.tex, uStep: [1.6 / (W / 4), 0] }, T.qb);
       ctx.draw(blur, { uSrc: T.qb.tex, uStep: [0, 1.6 / (H / 4)] }, T.qa);
+      if (engine.quality === 'low') return;     // bloom reuses the 1/4 blur
       ctx.draw(down, { uSrc: T.qa.tex, uTexel: [4 / W, 4 / H] }, T.ea);
       ctx.draw(blur, { uSrc: T.ea.tex, uStep: [2.2 / (W / 8), 0] }, T.eb);
       ctx.draw(blur, { uSrc: T.eb.tex, uStep: [0, 2.2 / (H / 8)] }, T.ea);
@@ -399,25 +431,35 @@ export default {
       render(c) {
         if (!T || !used) { c.copy(c.input, c.output); return; }
         const t = now();
+        const lv = isLive();
         let fM = 1, fL = 1;
         if (clearing) {
           const e = t - clearing;
           if (e >= POWER_DOWN_S) { finishClear(); c.copy(c.input, c.output); return; }
-          fM = fL = powerDown(e); dirty = true;
+          fM = fL = lv ? Math.pow(1 - e / POWER_DOWN_S, 1.6) : powerDown(e); dirty = true;
         } else if (live) {
-          if (live.end == null) fL = 0.94 + 0.06 * Math.sin(t * 90);
+          if (live.end == null) fL = lv ? 1 : 0.94 + 0.06 * Math.sin(t * 90);
           else {
             const e = t - live.end;
-            if (e >= POWER_UP_S) mergeLive();
-            else fL = powerUp(e);
+            if (e >= (lv ? 0.3 : POWER_UP_S)) mergeLive();
+            else fL = lv ? 1 : powerUp(e);
           }
           dirty = true;
         }
-        if (dirty) { buildGlow(fM, fL); dirty = false; }
+        if (lv && P('fade') >= 0.5 && !clearing && t - lastDecay > 0.2) {
+          const step = Math.max((t - lastDecay) / P('fadeS'), 1 / 255);
+          lastDecay = t;
+          ctx.draw(ctx.program(DECAY_FS), { uSrc: T.depM.tex, uStep: step }, T.tmp);
+          ctx.copy(T.tmp.tex, T.depM);
+          dirty = true;
+        }
+        if (dirty) { buildGlow(fM, fL, lv); dirty = false; }
         dim += ((clearing ? fM : 1) * P('dim') - dim) * Math.min(1, c.dt * 4);
         const hum = 1 - 0.03 * (0.5 + 0.5 * Math.sin(t * 61 + Math.sin(t * 7.3) * 4));
+        const breath = lv ? 1 + 0.05 * Math.sin(t * 1.7) : 1;
         c.draw(c.program(COMPOSITE_FS), {
-          uInput: c.input, uDepth: engine.tex.depth, uComb: T.comb.tex, uGlowT: T.qa.tex, uBloomT: T.ea.tex,
+          uInput: c.input, uDepth: engine.tex.depth, uPerson: engine.tex.person || engine.tex.depth, uHands: engine.tex.hands || engine.tex.depth,
+          uLive: lv ? 1 : 0, uBreath: breath, uBloomT: engine.quality === 'low' ? T.qa.tex : T.ea.tex, uComb: T.comb.tex, uGlowT: T.qa.tex,
           uM: engine.motion.matrix(engine.motion.frameIndex, ref),
           uGlow: P('glow'), uSpill: P('spill'), uDim: dim, uHum: hum,
         });

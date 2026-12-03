@@ -5,8 +5,8 @@ import { createHandsFx } from '../studio/ui/hands-fx.js';
 import { $, $$, h, clamp, store } from '../studio/ui/kit.js';
 
 // Live roster. Extend later with 'clone', 'portal', 'erase', 'weather', 'timewarp', 'lens'.
-const LIVE_ORDER = ['light', 'neon', 'freeze', 'clone', 'portal', 'erase'];
-const LIVE_NAMES = { light: 'Palm light', neon: 'Air neon', freeze: 'Freeze', clone: 'Clone me', portal: 'Wall portal', erase: 'Vanish' };
+const LIVE_ORDER = ['light', 'neon', 'freeze', 'clone', 'portal', 'erase', 'weather', 'timewarp', 'lens'];
+const LIVE_NAMES = { light: 'Palm light', neon: 'Air neon', freeze: 'Freeze', clone: 'Clone me', portal: 'Wall portal', erase: 'Vanish', weather: 'Weather', timewarp: 'Instant replay', lens: 'Show and zoom' };
 const ROOM_TOOLS = ['erase', 'portal']; // need the room behind you
 const Q = new URLSearchParams(location.search);
 const DEBUG = Q.has('debug');

@@ -10,6 +10,7 @@ const ID = 'inframe-camera', GROUP = 'inframe-camera-group', LABEL = 'Inframe Ca
 const LIVE = [
   ['light', 'Palm light'], ['neon', 'Air neon'], ['freeze', 'Freeze'],
   ['clone', 'Clone me'], ['portal', 'Wall portal'], ['erase', 'Vanish'],
+  ['weather', 'Weather'], ['timewarp', 'Instant replay'], ['lens', 'Show and zoom'],
 ];
 const store = {
   get(k, d) { try { const v = localStorage.getItem('inframe.' + k); return v == null ? d : JSON.parse(v); } catch { return d; } },

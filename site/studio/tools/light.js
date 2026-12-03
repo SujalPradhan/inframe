@@ -191,6 +191,49 @@ void main() {
   outColor = vec4(outc, 1.0);
 }`;
 
+
+// Live camera mode: a warm lamp in your palm. Cheap single full-res pass: room dims, the person (uPerson) gets
+// the light with a soft falloff, walls get less, skin gets a gentle specular lift, the hand glows.
+const LIVE_FS = `
+#include common
+uniform sampler2D uInput, uPerson, uHands;
+uniform int uN;
+uniform vec3 uLP[${MAXL}];
+uniform vec3 uLC[${MAXL}];
+uniform float uDim, uR, uBright, uAspect;
+void main() {
+  vec3 col = texture(uInput, vUv).rgb;
+  float person = smoothstep(0.15, 0.85, texture(uPerson, vUv).r);
+  float hands = texture(uHands, vUv).r;
+  vec3 lin = pow(max(col, 0.0), vec3(2.2));
+  float L0 = luma(col);
+  // ambient: the room sinks, you sink less; slight cool cast so the lamp reads warm
+  vec3 amb = pow(mix(vec3(1.0 - uDim), vec3(1.0 - uDim * 0.55), person), vec3(2.2));   // dim in display space
+  amb *= mix(vec3(1.0), vec3(0.93, 0.97, 1.06), clamp(uDim * 1.6, 0.0, 1.0));
+  vec3 E = vec3(0.0), S = vec3(0.0), G = vec3(0.0);
+  for (int i = 0; i < ${MAXL}; i++) {
+    if (i >= uN) break;
+    vec2 dv = (vUv - uLP[i].xy) * vec2(uAspect, 1.0);
+    float d = length(dv);
+    float R = uR * (0.7 + 0.6 * uLP[i].z);
+    float q = 1.0 + (d * d) / (R * R);
+    float a = 1.0 / (q * sqrt(q));
+    a *= 1.0 - smoothstep(2.0 * R, 4.5 * R, d);
+    vec3 lc = uLC[i];
+    E += lc * a * mix(0.30, 1.1, person);
+    S += lc * a * a * a * person * 0.16 * (0.5 + L0);          // soft sheen on skin
+    float core = exp(-d * d / (R * R * 0.05));
+    float bloom = exp(-d / (R * 0.45));
+    G += lc * (hands * (core * 0.9 + a * a * 0.4) + core * 0.16 + bloom * 0.05);
+  }
+  vec3 sum = lin * amb + lin * E * uBright * 1.7 + (S + G) * uBright * 0.55;
+  float m = max(max(sum.r, sum.g), sum.b);
+  if (m > 0.75) sum *= (0.75 + 0.25 * tanh((m - 0.75) / 0.25)) / m;    // soft shoulder, no clipping
+  vec3 c = pow(sum, vec3(1.0 / 2.2));
+  c += (hash12(gl_FragCoord.xy + fract(uDim * 7.0) * 31.0) - 0.5) / 255.0;   // dither against banding
+  outColor = vec4(c, 1.0);
+}`;
+
 const OVERLAY_FS = `
 #include common
 uniform int uN;
@@ -382,9 +425,12 @@ export default {
         ensure();
         const dt = Math.min(c.dt || 0.016, 0.1);
         const t = now();
+        const live = engine.source === 'camera';
         const wantDark = active || placed.some((l) => !l.dying) ? 1 : 0;
-        fade = ease(fade, wantDark, dt, 1 / (FADE_S * 0.28));
-        if (Math.abs(fade - wantDark) < 0.002) fade = wantDark;
+        if (!live) {
+          fade = ease(fade, wantDark, dt, 1 / (FADE_S * 0.28));
+          if (Math.abs(fade - wantDark) < 0.002) fade = wantDark;
+        }
         pulse = Math.max(0, pulse - dt * 2.2);
 
         // held light
@@ -392,10 +438,14 @@ export default {
         if (ps) {
           held.tx = ps.x; held.ty = ps.y;
           if (held.int < 0.02) { held.x = ps.x; held.y = ps.y; held.z = ps.z; }
-          held.x = ease(held.x, ps.x, dt, 22); held.y = ease(held.y, ps.y, dt, 22);
-          held.z = ease(held.z, ps.z, dt, 8);
+          held.x = ease(held.x, ps.x, dt, live ? 14 : 22); held.y = ease(held.y, ps.y, dt, live ? 14 : 22);
+          held.z = ease(held.z, ps.z, dt, live ? 5 : 8);
         }
-        held.int = ease(held.int, ps && ps.open ? 1 : ps ? 0.45 : 0, dt, 7);
+        if (live) {
+          // lamp swells in over ~0.4 s and fades out over ~0.9 s when the palm leaves; brief tracking drops don't flicker
+          const tgt = ps && ps.open ? 1 : ps ? 0.35 : 0;
+          held.int = ease(held.int, tgt, dt, tgt > held.int ? 6 : 3.2);
+        } else held.int = ease(held.int, ps && ps.open ? 1 : ps ? 0.45 : 0, dt, 7);
 
         // update placed
         for (const l of placed) l.vis = ease(l.vis, l.dying ? 0 : 1, dt, l.dying ? 7 : 12);
@@ -421,13 +471,27 @@ export default {
           list.push({ x: held.x, y: held.y, z: held.z, c: col, i: flick(1.7) * held.int * (1 + 0.5 * pulse), held: true });
         }
         const n = Math.min(list.length, MAXL);
+        if (live) {
+          const lampOn = Math.max(held.int, ...placed.map((l) => l.vis), 0);
+          fade = ease(fade, lampOn, dt, lampOn > fade ? 3 : 2.2);
+          if (fade < 0.003 && lampOn === 0) fade = 0;
+        }
         for (let i = 0; i < n; i++) {
           const q = list[i];
           Lp[i * 3] = q.x; Lp[i * 3 + 1] = 1 - q.y; Lp[i * 3 + 2] = q.z;
           Lc[i * 3] = q.c[0] * q.i; Lc[i * 3 + 1] = q.c[1] * q.i; Lc[i * 3 + 2] = q.c[2] * q.i;
         }
-        inst._list = list;
+        inst._list = list; inst._fade = fade;
 
+        if (live) {
+          if (n === 0 && fade <= 0) { c.copy(c.input, c.output); return; }
+          const lowQ = engine.quality === 'low';
+          c.draw(c.program(LIVE_FS), {
+            uInput: c.input, uPerson: engine.tex.person, uHands: engine.tex.hands, uN: n, uLP: Lp, uLC: Lc,
+            uDim: P('dark') * 0.55 * fade, uR: P('reach') * (lowQ ? 0.95 : 1.0), uBright: P('bright'), uAspect: c.aspect,
+          });
+          return;
+        }
         const relief = P('relief');
         const common = { uN: n, uLP: Lp, uLC: Lc, uK: K, uAspect: c.aspect, uNorm: norm.tex };
         if (c.frameId !== lastNormFrame) {

@@ -325,7 +325,8 @@ void main() {
 const COMPOSITE_FS = `
 #include common
 ${COMMON}
-uniform sampler2D uInput, uAtlas, uState;
+uniform sampler2D uInput, uAtlas, uState, uHands;
+uniform float uLive;
 uniform mat3 uMinv[8];
 uniform vec4 uC0[8];   // dest anchor (GL uv), scale, appear
 uniform vec4 uC1[8];   // flip, depth ratio, lift, poof
@@ -436,6 +437,7 @@ void main() {
     vec3 dustCol = vec3(0.88, 0.84, 0.78) * (0.65 + 0.35 * luma(col) * 1.5);
     col = mix(col, dustCol, clamp(dust * 0.85, 0.0, 1.0));
   }
+  col = mix(col, texture(uInput, uv).rgb, texture(uHands, uv).r * uLive);
   outColor = vec4(col, 1.0);
 }`;
 
@@ -502,6 +504,79 @@ void main() {
   outColor = vec4(col, a * uAlpha);
 }`;
 
+
+// ---- LIVE camera mode: "clone me". We keep our own ring of (colour, person-mask) tiles, because the engine's
+// history ring only has colour. A clone is you, ~0.4 s ago, shifted sideways, drawn behind the real you.
+const LIVE_N = 2;
+const RING_TW = 640, RING_TH = 360, RING_COLS = 5, RING_ROWS = 3, RING_SLOTS = RING_COLS * RING_ROWS;
+const RING_W = RING_TW * RING_COLS, RING_H = RING_TH * RING_ROWS;
+const RING_WRITE_FS = `
+uniform sampler2D uFrame, uPerson;
+uniform vec2 uOrigin;
+void main() {
+  vec2 uv = (gl_FragCoord.xy - uOrigin) / vec2(${RING_TW}.0, ${RING_TH}.0);
+  outColor = vec4(texture(uFrame, uv).rgb, texture(uPerson, uv).r);
+}`;
+const PICK_FS = `
+uniform sampler2D uPerson;
+uniform vec2 uAt;
+void main() {
+  float m = 0.0;
+  for (int j = -3; j <= 3; j++) for (int i = -3; i <= 3; i++) m += texture(uPerson, uAt + vec2(float(i), float(j)) * 3.0 / vec2(960.0, 540.0)).r;
+  outColor = vec4(m / 49.0, 0.0, 0.0, 1.0);
+}`;
+const LIVE_FS = `
+#include common
+uniform sampler2D uInput, uRing, uPerson, uHands;
+uniform float uLive, uLow;
+uniform vec4 uA[${LIVE_N}];      // offset (GL uv), alpha, entrance 1..0
+uniform vec4 uS[${LIVE_N}];      // origin px of slot A, slot B
+uniform float uT[${LIVE_N}];     // blend A -> B
+const vec2 RING = vec2(${RING_W}.0, ${RING_H}.0);
+const vec2 TS = vec2(${RING_TW}.0, ${RING_TH}.0);
+vec4 slot(vec2 o, vec2 s) {
+  return texture(uRing, (o + clamp(s * TS, vec2(0.5), TS - 0.5)) / RING);
+}
+vec4 lagged(vec2 oa, vec2 ob, float t, vec2 s) {
+  return mix(slot(oa, s), slot(ob, s), t);
+}
+void main() {
+  vec3 col = texture(uInput, vUv).rgb;
+  float real = smoothstep(0.25, 0.7, texture(uPerson, vUv).r);
+  for (int k = 0; k < ${LIVE_N}; k++) {
+    vec4 A = uA[k];
+    if (A.z <= 0.003) continue;
+    vec2 s = vUv - A.xy;
+    float ins = inside01(s);
+    if (ins <= 0.0) continue;
+    vec4 c = lagged(uS[k].xy, uS[k].zw, uT[k], s);
+    // soften + slightly shrink the matte so the old background never rims the copy
+    vec2 e = 1.6 / TS;
+    float m = c.a * 2.0;
+    float w = 2.0;
+    vec2 d1 = vec2(e.x, 0.0), d2 = vec2(0.0, e.y);
+    m += lagged(uS[k].xy, uS[k].zw, uT[k], s + d1).a + lagged(uS[k].xy, uS[k].zw, uT[k], s - d1).a;
+    m += lagged(uS[k].xy, uS[k].zw, uT[k], s + d2).a + lagged(uS[k].xy, uS[k].zw, uT[k], s - d2).a;
+    w += 4.0;
+    if (uLow < 0.5) {
+      vec2 d3 = e * 2.2;
+      m += lagged(uS[k].xy, uS[k].zw, uT[k], s + d3).a + lagged(uS[k].xy, uS[k].zw, uT[k], s - d3).a;
+      m += lagged(uS[k].xy, uS[k].zw, uT[k], s + vec2(d3.x, -d3.y)).a + lagged(uS[k].xy, uS[k].zw, uT[k], s - vec2(d3.x, -d3.y)).a;
+      w += 4.0;
+    }
+    m /= w;
+    float a = smoothstep(0.3, 0.72, m) * ins * A.z;
+    vec3 rgb = c.rgb;
+    // entrance: a faint cool shimmer that settles, then it is just another you
+    float en = A.w;
+    rgb = mix(rgb, rgb * vec3(0.9, 1.05, 1.2) + 0.1 * en, en * 0.6);
+    col = mix(col, rgb, a * (1.0 - real));
+  }
+  // the hand doing the gesture stays the real, live one
+  col = mix(col, texture(uInput, vUv).rgb, texture(uHands, vUv).r * uLive);
+  outColor = vec4(col, 1.0);
+}`;
+
 const ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="8.5" cy="6.8" r="2.6"/><path d="M3.5 19v-3.4a5 5 0 0 1 10 0V19"/><path d="M15.2 5.2a2.3 2.3 0 1 1 0 4.4" stroke-dasharray="2.2 2.2"/><path d="M16.5 12.2a4.5 4.5 0 0 1 4 4.4V19" stroke-dasharray="2.2 2.2"/></svg>';
 
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
@@ -532,6 +607,107 @@ export default {
     const clones = Array.from({ length: MAXC }, (_, i) => ({ i, used: false }));
     let held = null, hover = null, pulse = 0, sizeAtTwo = 300;
     let lastFid = -1, lastFrame = 0, lastR = 0, needAll = false;
+
+    // ---- live camera mode state
+    let ring = null, liveT = null, pickT = null;
+    const ringTs = new Float64Array(RING_SLOTS);
+    let ringHead = -1, ringCount = 0, ringFid = -1;
+    const live = Array.from({ length: LIVE_N }, (_, i) => ({ i, used: false }));
+    let lheld = null;
+    const isLive = () => engine.source === 'camera' && !!engine.tex.person;
+    const liveUsed = () => live.some((l) => l.used);
+
+    function pushRing(c) {
+      if (!isLive()) return;
+      if (!ring) {
+        ring = c.target(RING_W, RING_H, { format: 'rgba8' });
+        liveT = c.target(W, H, { format: 'rgba8' });
+        pickT = c.target(1, 1, { format: 'rgba8', filter: 'nearest' });
+      }
+      if (c.frameId === ringFid) return;
+      ringFid = c.frameId;
+      ringHead = (ringHead + 1) % RING_SLOTS;
+      ringCount = Math.min(ringCount + 1, RING_SLOTS);
+      ringTs[ringHead] = now();
+      const ox = (ringHead % RING_COLS) * RING_TW, oy = Math.floor(ringHead / RING_COLS) * RING_TH;
+      c.draw(c.program(RING_WRITE_FS), { uFrame: engine.tex.frame, uPerson: engine.tex.person, uOrigin: [ox, oy] },
+        ring, { scissor: [ox, oy, RING_TW, RING_TH], blend: 'none' });
+    }
+    // is there a person under the pinch? (one 1x1 readback on pinch-down)
+    function onPerson(c, x, y) {
+      pushRing(c);
+      c.draw(c.program(PICK_FS), { uPerson: engine.tex.person, uAt: [x, 1 - y] }, pickT);
+      const b = new Uint8Array(4);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, pickT.fbo);
+      gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, b);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      return b[0] / 255 > 0.45;
+    }
+    function startLive(ev) {
+      let s = live.find((l) => !l.used);
+      if (!s) s = live.filter((l) => l !== lheld).sort((a, b) => a.born - b.born)[0];
+      Object.assign(s, { used: true, born: now(), p0: { x: ev.x, y: ev.y }, off: { x: 0, y: 0 }, target: { x: 0, y: 0 },
+        appear: 0, fade: 1, dying: false, held: true, moved: false, lagS: 0.38 + 0.14 * s.i });
+      lheld = s;
+    }
+    function releaseLive() {
+      const l = lheld; lheld = null;
+      if (!l) return;
+      l.held = false;
+      if (!l.moved) l.dying = true;
+    }
+    function killLive() {
+      lheld = null;
+      let n = 0;
+      for (const l of live) if (l.used && !l.dying) { l.held = false; l.dying = true; l.delay = n++ * 0.12; }
+    }
+    function simulateLive(dt) {
+      for (const l of live) {
+        if (!l.used) continue;
+        if (l.held) {
+          const k = 1 - Math.exp(-dt * 9);          // easy, slightly slow: it steps out of you
+          l.off.x += (l.target.x - l.off.x) * k;
+          l.off.y += (l.target.y - l.off.y) * k;
+        }
+        const dist = Math.abs(l.off.x) * W;
+        const want = l.dying ? 0 : 1;
+        if (l.dying && l.delay > 0) { l.delay -= dt; continue; }
+        const sp = l.dying ? 1 / 0.7 : 1 / 0.5;
+        const target = want * clamp((dist - 10) / 70, 0, 1);
+        l.appear += clamp(target - l.appear, -sp * dt, sp * dt);
+        if (l.dying && l.appear <= 0.002) l.used = false;
+      }
+    }
+    const _ua = new Float32Array(LIVE_N * 4), _us = new Float32Array(LIVE_N * 4), _ut = new Float32Array(LIVE_N);
+    function renderLive(c, target, input) {
+      const t = now();
+      for (const l of live) {
+        const k = l.i * 4;
+        if (!l.used || ringCount === 0) { _ua[k + 2] = 0; continue; }
+        // newest slot that is at least lagS old (A), and the next newer one (B)
+        const want = t - l.lagS;
+        let a = ringHead, found = false;
+        for (let n = 0; n < ringCount; n++) {
+          const idx = (ringHead - n + RING_SLOTS) % RING_SLOTS;
+          a = idx;
+          if (ringTs[idx] <= want) { found = true; break; }
+        }
+        let b = a, f = 0;
+        if (found && a !== ringHead) {
+          b = (a + 1) % RING_SLOTS;
+          f = clamp((want - ringTs[a]) / Math.max(ringTs[b] - ringTs[a], 1e-3), 0, 1);
+        }
+        const e = l.appear * l.appear * (3 - 2 * l.appear);
+        _ua[k] = l.off.x; _ua[k + 1] = -l.off.y; _ua[k + 2] = e; _ua[k + 3] = 1 - e;
+        _us[k] = (a % RING_COLS) * RING_TW; _us[k + 1] = Math.floor(a / RING_COLS) * RING_TH;
+        _us[k + 2] = (b % RING_COLS) * RING_TW; _us[k + 3] = Math.floor(b / RING_COLS) * RING_TH;
+        _ut[l.i] = f;
+      }
+      c.draw(c.program(LIVE_FS), {
+        uInput: input, uRing: ring.tex, uPerson: engine.tex.person, uHands: engine.tex.hands,
+        uA: _ua, uS: _us, uT: _ut, uLow: engine.quality === 'low' ? 1 : 0,
+      }, target);
+    }
 
     function ensure() {
       if (atlas) return;
@@ -643,17 +819,24 @@ export default {
       params,
       setParam(id, v) { const p = params.find((x) => x.id === id); if (p) p.value = v; },
       activate() {},
-      deactivate() { if (held) release(null); hover = null; },
+      deactivate() { if (held) release(null); releaseLive(); hover = null; },
       onPointer(ev) {
         if (ev.type === 'hover') hover = ev;
-        else if (ev.type === 'down') { hover = ev; startClone(ev); }
-        else if (ev.type === 'move') {
+        else if (ev.type === 'down') {
           hover = ev;
+          if (isLive() && onPerson(ctx, ev.x, ev.y)) startLive(ev); else startClone(ev);
+        } else if (ev.type === 'move') {
+          hover = ev;
+          if (lheld) {
+            lheld.target.x = ev.x - lheld.p0.x; lheld.target.y = clamp((ev.y - lheld.p0.y) * 0.4, -0.12, 0.12);
+            if (Math.abs(ev.x - lheld.p0.x) * W > 14) lheld.moved = true;
+          }
           if (held) {
             held.target.x = ev.x; held.target.y = ev.y;
             if (Math.hypot((ev.x - held.p0.x) * W, (ev.y - held.p0.y) * H) > 14) held.moved = true;
           }
         } else if (ev.type === 'up') {
+          if (lheld) { if (!ev.cancelled) { lheld.target.x = ev.x - lheld.p0.x; lheld.target.y = clamp((ev.y - lheld.p0.y) * 0.4, -0.12, 0.12); } releaseLive(); }
           if (held && !ev.cancelled) { held.target.x = ev.x; held.target.y = ev.y; }
           release(ev);
         }
@@ -667,9 +850,23 @@ export default {
         } else if (ev.type === 'twohand-start') sizeAtTwo = p.value;
         else if (ev.type === 'twohand-move') p.value = Math.round(clamp(sizeAtTwo * ev.scale, p.min, p.max));
       },
-      isActiveLayer() { return clones.some((c) => c.used); },
+      isActiveLayer() { return clones.some((c) => c.used) || liveUsed(); },
       render(c) {
-        if (!clones.some((x) => x.used)) { c.copy(c.input, c.output); return; }
+        const clipOn = clones.some((x) => x.used);
+        let src = c.input;
+        if (liveUsed()) {
+          if (!isLive()) { for (const l of live) l.used = false; lheld = null; }
+          else {
+            pushRing(c);
+            simulateLive(Math.min(c.dt, 0.05));
+            if (liveUsed() && ring) {
+              renderLive(c, clipOn ? liveT : c.output, c.input);
+              if (!clipOn) return;
+              src = liveT.tex;
+            }
+          }
+        }
+        if (!clipOn) { c.copy(c.input, c.output); return; }
         ensure();
         refreshRow();
         const cur = engine.motion.frameIndex;
@@ -741,17 +938,25 @@ export default {
         const ord = new Float32Array(MAXC);
         order.forEach((cl, k) => { ord[k] = cl.i; });
         c.draw(c.program(COMPOSITE_FS), {
-          uInput: c.input, uAtlas: atlas.tex, uState: state[0].tex, uDepth: engine.tex.depth, uPlate: engine.tex.plate,
+          uInput: src, uHands: engine.tex.hands, uAtlas: atlas.tex, uState: state[0].tex, uDepth: engine.tex.depth, uPlate: engine.tex.plate,
           uMinv: minv, uC0: c0, uC1: c1, uC2: c2, uOrd: ord, uN: order.length, uTime: c.time,
         });
       },
       overlay(c) {
+        pushRing(c);
         const p = engine.input.primary;
         if (!p || !p.present) return;
         ensure();
         refreshRow();
         pulse = Math.max(0, pulse - c.dt * 2.5);
         const cl = held;
+        if (lheld) {
+          const l = lheld;
+          const uni = { uFrame: engine.tex.frame, uDepth: engine.tex.depth, uPlate: engine.tex.plate, uRow: rowT.tex, uTime: c.time, uAlpha: 0.7,
+            uPulse: 0, uMirror: 0, uHeld: 1, uCur: [l.p0.x + l.target.x, 1 - (l.p0.y + l.target.y / 0.4)], uSrc: [l.p0.x, 1 - l.p0.y], uR: 26, uScale: 1 };
+          c.draw(c.program(OVERLAY_FS), uni, c.output, { blend: 'alpha' });
+          return;
+        }
         const uni = {
           uFrame: engine.tex.frame, uDepth: engine.tex.depth, uPlate: engine.tex.plate, uRow: rowT.tex,
           uTime: c.time, uAlpha: 0.95, uPulse: pulse > 0 ? 1 - pulse : 0, uMirror: P('mirror') >= 0.5 ? 1 : 0,
@@ -767,8 +972,8 @@ export default {
         }
         c.draw(c.program(OVERLAY_FS), uni, c.output, { blend: 'alpha' });
       },
-      reset() { killAll(); },
-      onClip() { for (const cl of clones) { cl.used = false; cl.dying = false; } held = null; haveMap = false; },
+      reset() { killAll(); killLive(); },
+      onClip() { for (const cl of clones) { cl.used = false; cl.dying = false; } held = null; haveMap = false; for (const l of live) l.used = false; lheld = null; ringCount = 0; ringHead = -1; },
       dispose() {},
     };
     return inst;

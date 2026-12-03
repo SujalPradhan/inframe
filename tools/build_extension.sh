@@ -9,8 +9,7 @@ cp -r extension/manifest.json extension/src extension/runtime extension/popup ex
 cp -r site/studio site/vendor site/models "$OUT/app/"
 rm -f "$OUT/app/studio/dev.html"
 rm -f "$OUT/app/vendor/mediapipe/wasm/vision_wasm_nosimd_internal."*   # every Chrome with WebGL2 has wasm SIMD
-# portal needs other clips to open doors to
-if [ -d site/clips ]; then mkdir -p "$OUT/app/clips" && cp -r site/clips/* "$OUT/app/clips/"; fi
+# portal clips are streamed from the public site (runtime sets INFRAME_CLIPS_BASE), not bundled
 VER=$(python3 -c "import json;print(json.load(open('extension/manifest.json'))['version'])")
 (cd dist && rm -f "inframe-camera-$VER.zip" && zip -qr "inframe-camera-$VER.zip" inframe-camera)
 echo "built $OUT and dist/inframe-camera-$VER.zip"

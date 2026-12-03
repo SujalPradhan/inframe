@@ -17,6 +17,9 @@ const store = {
   set(k, v) { try { localStorage.setItem('inframe.' + k, JSON.stringify(v)); } catch {} },
 };
 
+// portal clips are not bundled (they would triple the download); stream them from the public site
+globalThis.INFRAME_CLIPS_BASE ??= 'https://sujalpradhan.github.io/inframe/';
+
 export async function createRuntime({ getUserMedia, enumerateDevices }) {
   const ui = createPanel();
   const engine = await createEngine(ui.canvas, {

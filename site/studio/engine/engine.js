@@ -195,7 +195,7 @@ const FLIP = new Float32Array([1, 0, 0, 0, -1, 0, 0, 1, 1]); // GL uv <-> top-le
 export async function createEngine(canvas, opts = {}) {
   const o = {
     historyFrames: 96, historyWidth: 480, fit: 'contain', hands: false, mouse: true, maxDpr: 2,
-    background: [0, 0, 0], chainOrder: null, quality: 'auto', ...opts,
+    background: [0, 0, 0], chainOrder: null, quality: 'auto', fixedBuffer: false, ...opts,
   };
   const gl = canvas.getContext('webgl2', {
     alpha: false, antialias: false, depth: false, stencil: false, premultipliedAlpha: false,
@@ -319,7 +319,10 @@ export async function createEngine(canvas, opts = {}) {
     if (headless) r = { left: 0, top: 0, width: W, height: H };
     cssRect = r;
     dpr = headless ? 1 : Math.min(quality === 'low' ? Math.min(1, o.maxDpr) : o.maxDpr, window.devicePixelRatio || 1);
-    const bw = Math.max(1, Math.round(r.width * dpr)), bh = Math.max(1, Math.round(r.height * dpr));
+    let bw = Math.max(1, Math.round(r.width * dpr)), bh = Math.max(1, Math.round(r.height * dpr));
+    // fixedBuffer: the drawing buffer is always the video size (CSS may scale it, e.g. a small private preview),
+    // so the clean output copy stays full resolution however small the canvas is shown
+    if (o.fixedBuffer) { bw = W; bh = H; }
     if (canvas.width !== bw || canvas.height !== bh) { canvas.width = bw; canvas.height = bh; }
     const va = W / H, ca = bw / bh;
     const cover = o.fit === 'cover';
@@ -424,8 +427,9 @@ export async function createEngine(canvas, opts = {}) {
   function uploadVideoFrame() {
     gl.bindTexture(gl.TEXTURE_2D, stackedTex);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    const srcImg = source === 'camera' && cam.frame ? cam.frame : video;
     try {
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, video);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, srcImg);
     } catch (e) { console.warn('[engine] video upload failed', e); return false; }
     if (source === 'camera') {
       draw(program(CAM_FS), { uCam: stackedTex, uCrop: cam.crop, uMirror: cam.mirror ? 1 : 0 }, frameT);
@@ -464,10 +468,11 @@ export async function createEngine(canvas, opts = {}) {
         cam.segCanvas.width = sw; cam.segCanvas.height = sh;
         cam.segCtx = cam.segCanvas.getContext('2d', { alpha: false, willReadFrequently: false });
       }
-      const g = cam.segCtx, vw = video.videoWidth, vh = video.videoHeight;
+      const img = cam.frame || video;
+      const g = cam.segCtx, vw = cam.frame ? cam.frame.displayWidth : video.videoWidth, vh = cam.frame ? cam.frame.displayHeight : video.videoHeight;
       const [cx, cy, cw, ch] = cam.crop;
       g.setTransform(cam.mirror ? -1 : 1, 0, 0, 1, cam.mirror ? sw : 0, 0);
-      try { g.drawImage(video, cx * vw, cy * vh, cw * vw, ch * vh, 0, 0, sw, sh); } catch {}
+      try { g.drawImage(img, cx * vw, cy * vh, cw * vw, ch * vh, 0, 0, sw, sh); } catch {}
       g.setTransform(1, 0, 0, 1, 0, 0);
       const m = seg.segment(cam.segCanvas, now);
       if (m.ready && m.version !== cam.maskVersion) {
@@ -517,6 +522,41 @@ export async function createEngine(canvas, opts = {}) {
     cam.coverageGrid = px;
   }
 
+  // Background clock: requestAnimationFrame (and video frame callbacks) stop in hidden tabs, which would freeze
+  // what the call sees. While hidden, a MediaStreamTrackProcessor on a clone of the camera track drives the
+  // engine: every camera frame is uploaded straight from its VideoFrame and the chain + output copy run.
+  function startCameraClock(stream) {
+    stopCameraClock();
+    const track = stream.getVideoTracks()[0];
+    if (!track || typeof MediaStreamTrackProcessor === 'undefined') return;
+    let t2;
+    try { t2 = track.clone(); } catch { return; }
+    const reader = new MediaStreamTrackProcessor({ track: t2 }).readable.getReader();
+    const clock = { stop: false, track: t2, reader };
+    cam.clock = clock;
+    (async () => {
+      while (!clock.stop) {
+        let r;
+        try { r = await reader.read(); } catch { break; }
+        if (r.done) break;
+        const vf = r.value;
+        if (!document.hidden || clock.stop || !running) { vf.close(); continue; }
+        try {
+          cam.frame = vf; newFrame = true;
+          frame(performance.now());
+        } catch (e) { console.warn('[engine] background frame failed', e); }
+        finally { cam.frame = null; vf.close(); }
+      }
+    })();
+  }
+  function stopCameraClock() {
+    const c = cam.clock;
+    if (!c) return;
+    c.stop = true; cam.clock = null;
+    try { c.reader.cancel(); } catch {}
+    try { c.track.stop(); } catch {}
+  }
+
   function cameraToVideo(lx, ly) {
     const [cx, cy, cw, ch] = cam.crop;
     const x = (lx - cx) / cw, y = (ly - cy) / ch;
@@ -564,6 +604,9 @@ export async function createEngine(canvas, opts = {}) {
   let raf = 0, running = true, snapshotWaiters = [], clipReady = false;
   function render(now) {
     raf = requestAnimationFrame(render);
+    frame(now);
+  }
+  function frame(now) {
     const cpu0 = performance.now();
     dt = Math.min(0.1, Math.max(1e-3, (now - lastNow) / 1000)); lastNow = now;
     fpsAcc += dt; fpsN++;
@@ -585,7 +628,7 @@ export async function createEngine(canvas, opts = {}) {
       // new video frame?
       let fresh = newFrame;
       if (!hasRVFC && video.currentTime !== lastVideoTime) fresh = true;
-      if (fresh && video.readyState >= 2) {
+      if (fresh && (video.readyState >= 2 || cam.frame)) {
         newFrame = false; lastVideoTime = video.currentTime;
         if (uploadVideoFrame()) {
           motion.frameIndex = currentFrameIndex();
@@ -776,6 +819,7 @@ export async function createEngine(canvas, opts = {}) {
       const vw = video.videoWidth || 1280, vh = video.videoHeight || 720, ca = vw / vh, va = W / H;
       cam.crop = ca > va ? [(1 - va / ca) / 2, 0, va / ca, 1] : [0, (1 - ca / va) / 2, 1, ca / va];
       if (hasRVFC) rvfcHandle = video.requestVideoFrameCallback(onVideoFrame);
+      if (c.backgroundClock !== false) startCameraClock(stream);
       // reset per-source state
       histCount = 0; histHead = histN - 1;
       motion.available = false; motion.mats = null; motion.frames = 0; motion.fps = 30;
@@ -804,6 +848,7 @@ export async function createEngine(canvas, opts = {}) {
     stopCamera() {
       if (source !== 'camera') return;
       input.stop();
+      stopCameraClock();
       if (cam.stream && cam.ownsStream) cam.stream.getTracks().forEach((t) => t.stop());
       cam.stream = null;
       video.srcObject = null;

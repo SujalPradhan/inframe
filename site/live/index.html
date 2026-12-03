@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Inframe Live</title>
+<meta name="description" content="Your hands edit your camera, live, in any video call.">
+<meta name="theme-color" content="#06070a">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%2307080b'/%3E%3Crect x='7' y='8' width='18' height='16' rx='4' fill='none' stroke='%238b8dff' stroke-width='2.4'/%3E%3Ccircle cx='16' cy='16' r='3' fill='%23ff8ad8'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Instrument+Serif:ital@0;1&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="live.css">
+</head>
+<body data-phase="start">
+<div class="ambient" aria-hidden="true"></div>
+
+<!-- start / loading / denied -->
+<section class="start" id="start" aria-label="Start Inframe Live">
+  <a class="wordmark" href="../"><span class="mark"></span>Inframe <span class="wm-sub">Live</span></a>
+  <div class="start-card">
+    <p class="eyebrow">For Google Meet, Zoom and friends</p>
+    <h1>Your hands edit<br><em>your camera</em>, live.</h1>
+    <p class="lede">Your hands edit your camera, live, in any video call. Light your palm, draw neon in the air, freeze a moment. Everyone sees your hand do it.</p>
+    <div class="start-actions" id="startActions">
+      <button class="btn primary" id="startBtn" type="button"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 10l5-3v10l-5-3"/><rect x="3" y="6" width="12" height="12" rx="3"/></svg>Start camera</button>
+    </div>
+    <div class="progress" id="progress" hidden><i id="progressBar"></i><span id="progressText">Starting camera</span></div>
+    <div class="denied" id="denied" hidden>
+      <b id="deniedTitle">Camera is blocked</b>
+      <p id="deniedText">Allow camera access for this site in your browser's address bar, then try again.</p>
+      <button class="btn" id="retryBtn" type="button">Try again</button>
+    </div>
+    <p class="fine">Everything runs on your device. Nothing is uploaded.</p>
+  </div>
+</section>
+
+<!-- control room -->
+<main class="app" id="app" hidden>
+  <header class="bar">
+    <a class="wordmark" href="../"><span class="mark"></span>Inframe <span class="wm-sub">Live</span></a>
+    <div class="bar-actions">
+      <span class="private"><i></i>Private preview</span>
+      <button class="btn primary sm" id="outBtn" type="button">Output window <kbd>O</kbd></button>
+      <button class="btn sm" id="helpBtn" type="button">Use in Meet</button>
+      <button class="icon-btn" id="setBtn" type="button" aria-label="Settings"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></svg></button>
+    </div>
+  </header>
+
+  <div class="stage-wrap" id="stageWrap">
+    <div class="stage" id="stage">
+      <canvas id="view"></canvas>
+      <canvas id="handsfx"></canvas>
+
+      <div class="pill" id="pill" data-state="off">
+        <svg class="ring" viewBox="0 0 24 24" width="22" height="22"><circle class="trk" cx="12" cy="12" r="9"/><circle class="fill" id="ringFill" cx="12" cy="12" r="9" pathLength="1"/></svg>
+        <span id="pillText">Pinch and hold to start</span>
+      </div>
+      <div class="badges">
+        <div class="badge" id="frozenBadge" hidden>Frame frozen</div>
+        <div class="badge warn" id="roomBadge" hidden>Lean out of frame for 2 seconds so I can see the room</div>
+      </div>
+      <div class="dbg" id="debugReadout" hidden></div>
+      <div class="toast" id="toast" role="status"></div>
+      <div class="hint" id="hint"></div>
+    </div>
+    <nav class="dock glass" id="dock" aria-label="Effects"><i class="ind" id="dockInd"></i></nav>
+  </div>
+
+  <aside class="sheet glass" id="settings" hidden aria-label="Settings">
+    <h3>Settings</h3>
+    <label class="row"><span>Camera</span><select id="camSel"></select></label>
+    <label class="row sw"><span>Mirror output<small>Off = people see you like a normal webcam. Text drawn in the air reads mirrored to them.</small></span><input type="checkbox" id="mirrorChk"></label>
+    <div class="row"><span>Room capture<small>How much of the room I have seen without you in it</small></span><div class="meter"><i id="covBar"></i><b id="covPct">0%</b></div></div>
+    <div class="row"><button class="btn sm" id="resetBtn" type="button">Reset all effects</button><span class="kbdhint">Keys: A arm, O output, 1-<em id="keyN">3</em> effects</span></div>
+  </aside>
+
+  <aside class="sheet glass wide" id="help" hidden aria-label="Use in Meet or Zoom">
+    <h3>Use in Meet or Zoom</h3>
+    <p class="soft">A Chrome extension is coming in v0.8. Today, with OBS:</p>
+    <ol>
+      <li>Click <b>Output window</b> (opens a clean window called "Inframe Output").</li>
+      <li>In OBS add a source: <b>Sources, Window Capture, "Inframe Output"</b>.</li>
+      <li>Click <b>Start Virtual Camera</b>.</li>
+      <li>In Meet or Zoom pick <b>OBS Virtual Camera</b> as your camera.</li>
+    </ol>
+    <p class="soft">Keep the output window open. This page is your private control room, it never goes to the call.</p>
+  </aside>
+</main>
+
+<script type="module" src="live.js"></script>
+</body>
+</html>

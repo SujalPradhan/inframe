@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Inframe Output</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>html,body{margin:0;height:100%;background:#000;overflow:hidden;cursor:none}video{display:block;width:100vw;height:100vh;object-fit:contain;background:#000}</style>
+</head>
+<body>
+<video id="v" autoplay muted playsinline></video>
+<script>
+(function () {
+  var v = document.getElementById('v');
+  function attach() {
+    var o = null;
+    try { o = window.opener && window.opener.inframeOutput; } catch (e) {}
+    if (!o) return false;
+    var s = o.stream();
+    if (v.srcObject !== s) { v.srcObject = s; }
+    v.play().catch(function () {});
+    return true;
+  }
+  if (!attach()) { var t = setInterval(function () { if (attach()) clearInterval(t); }, 500); }
+  // the opener can swap the stream (mirror toggle returns the same one, camera reload may not)
+  setInterval(attach, 1500);
+  document.addEventListener('dblclick', function () { document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen().catch(function () {}); });
+  addEventListener('beforeunload', function () { try { window.opener.inframeOutput.closed(); } catch (e) {} });
+})();
+</script>
+</body>
+</html>

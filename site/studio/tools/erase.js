@@ -252,6 +252,157 @@ void main() {
   outColor = vec4(mix(live, col, uFade), 1.0);
 }`;
 
+
+// ---------------------------------------------------------------------------------------------
+// LIVE CAMERA MODE: the painted area (dilated generously) is a region of the frame; any PERSON
+// pixel inside it is replaced by the room (live plate where it was seen clean, a pull-push fill
+// from the clean surroundings elsewhere), so a vanished arm stays vanished while it moves.
+// ---------------------------------------------------------------------------------------------
+const REGION_FS = `
+uniform sampler2D uMask;
+uniform vec2 uPx;
+void main() {
+  float v = texture(uMask, vUv).r;
+  for (int k = 0; k < 4; k++) {
+    float r = k == 0 ? 5.0 : k == 1 ? 12.0 : k == 2 ? 21.0 : 31.0;
+    float w = k == 0 ? 1.0 : k == 1 ? 0.97 : k == 2 ? 0.8 : 0.5;
+    for (int i = 0; i < 8; i++) {
+      float a = float(i) * 0.7853982 + float(k) * 0.3;
+      v = max(v, texture(uMask, vUv + vec2(cos(a), sin(a)) * r * uPx).r * w);
+    }
+  }
+  outColor = vec4(smoothstep(0.1, 0.55, v), 0.0, 0.0, 1.0);
+}`;
+
+// how much of the person lies inside the region: 48x27 cells, r = person in region, g = person
+const RATIO_FS = `
+uniform sampler2D uRegion, uPerson;
+void main() {
+  float a = 0.0, b = 0.0;
+  for (int j = 0; j < 4; j++) for (int i = 0; i < 4; i++) {
+    vec2 u = vUv + (vec2(float(i), float(j)) - 1.5) * vec2(1.0 / 48.0 / 4.0, 1.0 / 27.0 / 4.0);
+    float p = step(0.5, texture(uPerson, u).r);
+    a += p * step(0.4, texture(uRegion, u).r); b += p;
+  }
+  outColor = vec4(a / 16.0, b / 16.0, 0.0, 1.0);
+}`;
+
+// room statistics outside the person: A = (live*w, w), B = (plate*w, w)
+const LSTATS_FS = `
+uniform sampler2D uPerson, uHands, uInput, uPlate;
+uniform float uWhich;
+void main() {
+  float p = max(texture(uPerson, vUv).r, texture(uHands, vUv).r);
+  for (int i = 0; i < 8; i++) {
+    float a = float(i) * 0.7853982;
+    vec2 d = vec2(cos(a) * 0.5625, sin(a));
+    p = max(p, texture(uPerson, vUv + d * 0.012).r);
+    p = max(p, texture(uPerson, vUv + d * 0.028).r);
+  }
+  vec4 pl = texture(uPlate, vUv);
+  float w = smoothstep(0.5, 0.9, pl.a) * (1.0 - smoothstep(0.05, 0.3, p));
+  vec3 c = uWhich < 0.5 ? texture(uInput, vUv).rgb : pl.rgb;
+  outColor = vec4(c * w, w);
+}`;
+
+const LIVE_FS = `
+#include common
+uniform sampler2D uInput, uRegion, uProg, uStatA, uStatB, uPerson, uHands, uPlate;
+uniform float uFade, uTime, uMaxLod, uWhole, uWholeOn, uHandKeep;
+uniform vec2 uRes;
+
+void pullPush(vec2 uv, out vec3 la, out vec3 pa, out float support) {
+  vec3 fa = vec3(0.0), fb = vec3(0.0); float wsum = 0.0;
+  for (int i = 1; i <= 7; i++) {
+    float lod = min(float(i), uMaxLod);
+    vec4 a = textureLod(uStatA, uv, lod);
+    vec4 b = textureLod(uStatB, uv, lod);
+    float inv = 1.0 / max(a.a, 1e-4);
+    float w = clamp(a.a * 1.6, 0.0, 1.0) * (1.0 - wsum);
+    fa += a.rgb * inv * w; fb += b.rgb * inv * w;
+    wsum += w;
+  }
+  float n = 1.0 / max(wsum, 1e-4);
+  la = fa * n; pa = fb * n; support = wsum;
+}
+
+float personAt(vec2 uv) {
+  float p = texture(uPerson, uv).r;
+  for (int i = 0; i < 8; i++) {
+    float a = float(i) * 0.7853982;
+    vec2 d = vec2(cos(a) * 0.5625, sin(a));
+    p = max(p, texture(uPerson, uv + d * 0.006).r);
+    p = max(p, texture(uPerson, uv + d * 0.014).r * 0.9);
+  }
+  return smoothstep(0.12, 0.5, p);
+}
+
+float ratio(vec2 uv) {
+  float cov = max(texture(uRegion, uv).r, uWholeOn);
+  float p = texture(uProg, uv).r;
+  return max(p / max(cov, 1e-3) * 0.98, uWhole);
+}
+float front(vec2 uv) {
+  float cov = max(texture(uRegion, uv).r, uWholeOn);
+  float n = fbm(uv * vec2(16.0, 9.0) * 1.6);
+  float th = 0.08 + n * 0.8;
+  float r = ratio(uv);
+  return (1.0 - abs(smoothstep(th - 0.05, th + 0.05, r) * 2.0 - 1.0)) * step(0.02, cov) * step(r, 0.985);
+}
+
+void main() {
+  vec3 live = texture(uInput, vUv).rgb;
+  float cov = max(texture(uRegion, vUv).r, uWholeOn);
+  float embers = 0.0;
+  for (int k = 0; k < 3; k++) {
+    float fk = float(k);
+    float rise = fract(uTime * (0.55 + 0.17 * fk) + fk * 0.37);
+    vec2 su = vUv + vec2(sin(uTime * 2.0 + fk * 2.1 + vUv.y * 30.0) * 0.004, -rise * 0.045);
+    float f = front(su) * texture(uPerson, su).r;
+    vec2 cell = floor(vUv * vec2(320.0, 180.0) + vec2(fk * 17.0, floor(uTime * 9.0 + fk)));
+    embers += f * step(0.93, hash12(cell)) * (1.0 - rise);
+  }
+  if (cov < 0.002 && embers < 0.001) { outColor = vec4(live, 1.0); return; }
+
+  vec3 la, pa; float sup;
+  pullPush(vUv, la, pa, sup);
+  float known = smoothstep(0.05, 0.35, sup);
+  vec4 pl = texture(uPlate, vUv);
+  vec3 gain = mix(vec3(1.0), clamp((la + 0.02) / (pa + 0.02), vec3(0.7), vec3(1.45)), known);
+  float seen = smoothstep(0.35, 0.85, pl.a);
+  // never-seen room: smooth colour from the clean surroundings (pull-push) + real texture borrowed from
+  // the nearest clean patch of the live room (fences, floors repeat), as detail around its own local mean
+  vec3 fill = la;
+  vec3 det = vec3(0.0); float got = 0.0;
+  for (int i = 0; i < 12; i++) {
+    float fi = float(i);
+    float mag = 0.12 + 0.085 * floor(fi * 0.5);
+    float sgn = mod(fi, 2.0) < 0.5 ? 1.0 : -1.0;
+    vec2 cu = vUv + vec2(sgn * mag, 0.0);
+    vec4 a = textureLod(uStatA, cu, 1.0);
+    float ok = inside01(cu) * step(0.8, a.a) * (1.0 - got);
+    vec4 a3 = textureLod(uStatA, cu, 2.0);
+    vec3 d = clamp(texture(uInput, cu).rgb - a3.rgb / max(a3.a, 1e-3), vec3(-0.055), vec3(0.055));
+    det += d * ok; got += ok;
+  }
+  fill += det;
+  vec3 bg = mix(fill, pl.rgb * gain, seen);
+  float gn = hash12(floor(vUv * uRes) + fract(uTime * 7.31) * 113.0) + hash12(floor(vUv * uRes) * 1.7 + fract(uTime * 3.7) * 71.0) - 1.0;
+  bg += gn * 0.026 * (0.5 + luma(bg));
+
+  float n = fbm(vUv * vec2(16.0, 9.0) * 1.6);
+  float th = 0.08 + n * 0.8;
+  float r = ratio(vUv);
+  float reveal = smoothstep(th - 0.05, th + 0.05, r);
+  float pd = personAt(vUv);
+  float hand = texture(uHands, vUv).r * uHandKeep;
+  float m = pd * smoothstep(0.0, 0.6, cov) * reveal * (1.0 - hand);
+  float edge = (1.0 - abs(reveal * 2.0 - 1.0)) * step(0.02, cov) * step(r, 0.985) * pd;
+  vec3 col = mix(live, bg, m);
+  col += vec3(1.0, 0.78, 0.45) * edge * 0.9 + vec3(1.0, 0.9, 0.7) * min(embers, 1.0) * 0.9;
+  outColor = vec4(mix(live, col, uFade), 1.0);
+}`;
+
 const ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 20h12"/><path d="M5.2 14.2 13.2 5a2 2 0 0 1 3 0l3 3.4a2 2 0 0 1 0 2.6L13 18.5H8.5z"/><path d="M9.5 9.8l5.6 5.4"/></svg>';
 
 export default {
@@ -264,10 +415,16 @@ export default {
     { gesture: 'palm', text: 'Hold palm to restore', mouse: 'Press Z to restore' },
   ],
   create(engine, ctx) {
-    const params = [{ id: 'size', label: 'Brush', min: 20, max: 260, step: 1, value: 80 }];
+    const params = [
+      { id: 'size', label: 'Brush', min: 20, max: 260, step: 1, value: 80 },
+      // camera mode only: vanish the whole person mask (empty-chair gag). Painting over >40% of you does it too.
+      { id: 'whole', label: 'Whole me', type: 'toggle', min: 0, max: 1, step: 1, value: 0, live: true },
+    ];
     const P = (id) => params.find((p) => p.id === id).value;
     let mask = null, prog = null, statA = null, statB = null, used = false;
     let clean = null, diff = null, reach = null, eff = null, keys = null, keysFor = null;
+    let region = null, ratioT = null, lstatA = null, lstatB = null, wholeAmt = 0, autoWhole = false, lastRatio = -1e9, handKeep = 0;
+    const ratioBuf = new Uint8Array(48 * 27 * 4);
     let painting = false, lastPaint = -1e9, clearing = 0, lastRadius = 40, sizeAtTwohand = 80, pulse = 0;
     const now = () => performance.now() / 1000;
 
@@ -282,6 +439,56 @@ export default {
       reach = [ctx.target(mask.w, mask.h, { format: 'r8' }), ctx.target(mask.w, mask.h, { format: 'r8' })];
       eff = ctx.target(mask.w, mask.h, { format: 'r8' });
       loadKeys();
+    }
+
+    function ensureLive() {
+      if (!region) {
+        region = ctx.target(mask.w, mask.h, { format: 'r8' });
+        ratioT = ctx.target(48, 27, { format: 'rgba8' });
+        lstatA = ctx.target(STATS_W, STATS_H, { format: 'rgba16f', mipmap: true });
+        lstatB = ctx.target(STATS_W, STATS_H, { format: 'rgba16f', mipmap: true });
+      }
+    }
+
+    function renderLive(c) {
+      ensureLive();
+      const t = now();
+      let fade = 1;
+      if (clearing) {
+        fade = Math.max(0, 1 - (t - clearing) / CLEAR_S);
+        fade = fade * fade * (3 - 2 * fade);
+        if (fade <= 0) { finishClear(); c.copy(c.input, c.output); return; }
+      }
+      const px = [1 / mask.w, 1 / mask.h];
+      c.draw(c.program(REGION_FS), { uMask: mask.tex, uPx: px }, region);
+      if (t - lastPaint < DISSOLVE_S + 0.2) {
+        c.draw(c.program(PROGRESS_FS), { uPrev: prog[0].tex, uMask: region.tex, uStep: c.dt / DISSOLVE_S }, prog[1]);
+        prog.reverse();
+      }
+      // painted over most of you? then it is all of you
+      if (!autoWhole && used && t - lastPaint < 2.5 && t - lastRatio > 0.25) {
+        lastRatio = t;
+        c.draw(c.program(RATIO_FS), { uRegion: region.tex }, ratioT);
+        const gl = ctx.gl;
+        gl.bindFramebuffer(gl.FRAMEBUFFER, ratioT.fbo);
+        gl.readPixels(0, 0, 48, 27, gl.RGBA, gl.UNSIGNED_BYTE, ratioBuf);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        let a = 0, b = 0;
+        for (let i = 0; i < ratioBuf.length; i += 4) { a += ratioBuf[i]; b += ratioBuf[i + 1]; }
+        if (b > 0.012 * 48 * 27 * 255 && a / b > 0.4 && !painting) autoWhole = true;
+      }
+      const wholeOn = P('whole') > 0.5 || autoWhole;
+      wholeAmt = Math.max(0, Math.min(1, wholeAmt + (wholeOn ? 1 : -1) * c.dt / 1.1));
+      handKeep += ((painting || t - lastPaint < 0.3 ? 1 : 0) - handKeep) * Math.min(1, c.dt * 10);
+      const un = { uPerson: engine.tex.person, uHands: engine.tex.hands, uPlate: engine.tex.plate, uInput: c.input };
+      c.draw(c.program(LSTATS_FS), { ...un, uWhich: 0 }, lstatA);
+      c.draw(c.program(LSTATS_FS), { ...un, uWhich: 1 }, lstatB);
+      lstatA.mips(); lstatB.mips();
+      c.draw(c.program(LIVE_FS), {
+        uInput: c.input, uRegion: region.tex, uProg: prog[0].tex, uStatA: lstatA.tex, uStatB: lstatB.tex,
+        uFade: fade, uWhole: wholeAmt, uWholeOn: wholeOn || wholeAmt > 0 ? 1 : 0, uHandKeep: handKeep,
+        uRes: [engine.size.w, engine.size.h], uMaxLod: Math.floor(Math.log2(STATS_W)),
+      });
     }
 
     // key plates, loaded here so the tool can choose between them (the engine only exposes their blend)
@@ -326,7 +533,8 @@ export default {
     }
 
     function finishClear() {
-      clearing = 0; used = false;
+      clearing = 0; used = false; autoWhole = false; wholeAmt = 0;
+      if (params[1].value) params[1].value = 0;
       mask?.clear(-1);
       prog?.forEach((t) => t.clear([0, 0, 0, 0]));
       reach?.forEach((t) => t.clear([0, 0, 0, 0]));
@@ -335,7 +543,10 @@ export default {
 
     const inst = {
       params,
-      setParam(id, v) { const p = params.find((x) => x.id === id); if (p) p.value = v; },
+      setParam(id, v) {
+        const p = params.find((x) => x.id === id); if (!p) return; p.value = v;
+        if (id === 'whole' && v > 0.5 && engine.source === 'camera') { ensure(); used = true; clearing = 0; }
+      },
       onClip() { keys = null; keysFor = null; if (mask) loadKeys(); finishClear(); },
       activate() {}, deactivate() { painting = false; mask?.end(0); },
       onPointer(ev) {
@@ -353,8 +564,9 @@ export default {
         else if (ev.type === 'twohand-start') sizeAtTwohand = p.value;
         else if (ev.type === 'twohand-move') p.value = Math.round(Math.max(p.min, Math.min(p.max, sizeAtTwohand * ev.scale)));
       },
-      isActiveLayer() { return used; },
+      isActiveLayer() { return used || wholeAmt > 0; },
       render(c) {
+        if (engine.source === 'camera') { ensure(); return renderLive(c); }
         const t = now();
         let fade = 1;
         if (clearing) {

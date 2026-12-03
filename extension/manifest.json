@@ -1,0 +1,31 @@
+{
+  "manifest_version": 3,
+  "name": "Inframe Camera",
+  "version": "0.8.0",
+  "description": "Edit your webcam with your hands, live, in Google Meet, Zoom and Teams on the web. Pick \"Inframe Camera\" as your camera.",
+  "icons": { "16": "icons/16.png", "48": "icons/48.png", "128": "icons/128.png" },
+  "action": { "default_popup": "popup/popup.html", "default_title": "Inframe Camera" },
+  "permissions": ["storage"],
+  "content_scripts": [
+    {
+      "matches": ["https://meet.google.com/*", "https://*.zoom.us/*", "https://teams.microsoft.com/*", "https://teams.live.com/*", "https://discord.com/*", "https://whereby.com/*", "http://localhost/*", "http://127.0.0.1/*"],
+      "js": ["src/bridge.js"],
+      "run_at": "document_start",
+      "all_frames": true,
+      "world": "ISOLATED"
+    },
+    {
+      "matches": ["https://meet.google.com/*", "https://*.zoom.us/*", "https://teams.microsoft.com/*", "https://teams.live.com/*", "https://discord.com/*", "https://whereby.com/*", "http://localhost/*", "http://127.0.0.1/*"],
+      "js": ["src/inject.js"],
+      "run_at": "document_start",
+      "all_frames": true,
+      "world": "MAIN"
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": ["app/*", "runtime/*"],
+      "matches": ["https://meet.google.com/*", "https://*.zoom.us/*", "https://teams.microsoft.com/*", "https://teams.live.com/*", "https://discord.com/*", "https://whereby.com/*", "http://localhost/*", "http://127.0.0.1/*"]
+    }
+  ]
+}

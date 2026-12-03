@@ -35,6 +35,7 @@ import tools, { CHAIN_ORDER } from './tools/index.js';
 
 const q = new URLSearchParams(location.search);
 const mouseOnly = q.has('mouse');
+let camState = '';
 const $ = (s) => document.querySelector(s);
 const engine = await createEngine($('#view'), { historyFrames: 96, historyWidth: 480, chainOrder: CHAIN_ORDER });
 window.engine = engine;
@@ -58,9 +59,28 @@ for (const m of tools) {
 engine.on('tool', ({ id }) => document.querySelectorAll('#toolbar button').forEach((b) => b.classList.toggle('on', b.dataset.id === id)));
 engine.setActiveTool(q.get('tool') || tools[0].id);
 
-const first = clips.find((c) => c.id === q.get('clip')) || clips[0];
-$('#clip').value = first.id;
-await engine.loadClip(first);
+// ?live=1: webcam as the video (camera mode). ?view=person|plate|coverage|hands|depth shows an engine texture.
+const live = q.has('live');
+const view = q.get('view');
+if (view) {
+  const FS = {
+    person: 'uniform sampler2D uPerson; void main(){ outColor = vec4(vec3(texture(uPerson, vUv).r), 1.0); }',
+    hands: 'uniform sampler2D uHands, uFrame; void main(){ float h = texture(uHands, vUv).r; outColor = vec4(mix(texture(uFrame, vUv).rgb * 0.4, vec3(1.0, 0.4, 0.8), h), 1.0); }',
+    depth: 'uniform sampler2D uDepth; void main(){ outColor = vec4(vec3(texture(uDepth, vUv).r), 1.0); }',
+    plate: 'uniform sampler2D uPlate; void main(){ outColor = vec4(texture(uPlate, vUv).rgb, 1.0); }',
+    coverage: 'uniform sampler2D uPlate; void main(){ vec4 p = texture(uPlate, vUv); outColor = vec4(mix(vec3(0.6, 0.0, 0.2), p.rgb, p.a), 1.0); }',
+  }[view];
+  engine.addTool({ id: 'zz-debug', name: 'debug', create: (eng, ctx) => ({ isActiveLayer: () => true, render(c) { c.draw(c.program(FS), {}); } }) });
+}
+if (live) {
+  engine.input.requireArm = q.has('arm'); engine.input.armed = !q.has('arm'); engine.input.pinchConfirmMs = +(q.get('confirm') || 0);
+  await engine.loadCamera({ hands: !mouseOnly, onProgress: (p, msg) => { camState = `${Math.round(p * 100)}% ${msg}`; } });
+  engine.ready.then(() => { camState = 'live · hands ' + (engine.input.delegate || 'off') + ' · seg ' + (engine.segmenter?.delegate || 'off'); });
+} else {
+  const first = clips.find((c) => c.id === q.get('clip')) || clips[0];
+  $('#clip').value = first.id;
+  await engine.loadClip(first);
+}
 if (q.has('paused')) engine.pause();
 
 $('#play').onclick = () => { engine.paused ? engine.play() : engine.pause(); $('#play').textContent = engine.paused ? 'Play' : 'Pause'; };
@@ -73,15 +93,15 @@ addEventListener('keydown', (e) => {
   if (e.key === ' ') { e.preventDefault(); $('#play').click(); }
 });
 
-let camState = mouseOnly ? 'mouse (?mouse=1)' : 'starting camera…';
-if (!mouseOnly) {
+if (!live) camState = mouseOnly ? 'mouse (?mouse=1)' : 'starting camera…';
+if (!mouseOnly && !live) {
   engine.input.start({ onProgress: (p, msg) => { camState = `${Math.round(p * 100)}% ${msg}`; } })
     .then(() => { camState = 'hands ' + engine.input.delegate; const v = $('#cam'); v.srcObject = engine.input.cameraVideo.srcObject; v.play(); v.style.display = 'block'; })
     .catch((e) => { camState = 'mouse (camera ' + engine.input.status + ')'; console.info('camera unavailable', e?.name || e); });
 }
 setInterval(() => {
   const hs = engine.input.hands.filter((h) => h.present && h.source === 'hand').map((h) => `${h.id}${h.pinch ? '●' : '○'}${h.palmOpen ? '✋' : ''}${h.fist ? '✊' : ''} z${h.z.toFixed(2)}`).join(' ');
-  $('#stats').textContent = `${engine.stats.fps.toFixed(0)} fps · ${engine.stats.frameMs.toFixed(1)} ms cpu · plate ${engine.plateMode} · ${camState}${engine.input.detectHz ? ' @' + engine.input.detectHz.toFixed(0) + 'Hz' : ''} ${hs}`;
+  $('#stats').textContent = `${engine.stats.fps.toFixed(0)} fps · ${engine.stats.frameMs.toFixed(1)} ms cpu · plate ${engine.plateMode}${live ? ' ' + Math.round(engine.plateCoverage * 100) + '%' : ''} · ${camState}${engine.input.detectHz ? ' @' + engine.input.detectHz.toFixed(0) + 'Hz' : ''} ${hs}`;
 }, 250);
 window.harnessReady = true;
 </script>

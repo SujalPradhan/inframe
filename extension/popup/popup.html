@@ -1,0 +1,31 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Inframe Camera</title>
+<style>
+  body { margin: 0; width: 300px; font: 13px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; background: #12131a; color: #ececf1; }
+  .wrap { padding: 16px; }
+  h1 { font-size: 15px; margin: 0 0 4px; display: flex; align-items: center; gap: 8px; }
+  h1 img { width: 22px; height: 22px; border-radius: 6px; }
+  p { margin: 8px 0; color: #b4b6c4; }
+  ol { margin: 8px 0; padding-left: 18px; color: #d7d8e0; }
+  li { margin: 3px 0; }
+  .row { display: flex; align-items: center; justify-content: space-between; margin-top: 12px; padding: 10px 12px; border-radius: 10px; background: rgba(255,255,255,.05); }
+  .sw { appearance: none; width: 36px; height: 20px; border-radius: 99px; background: #3a3c4a; position: relative; cursor: pointer; transition: background .2s; }
+  .sw::after { content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: #fff; transition: transform .2s; }
+  .sw:checked { background: #8b8dff; } .sw:checked::after { transform: translateX(16px); }
+  kbd { font: inherit; padding: 0 5px; border-radius: 4px; background: rgba(255,255,255,.08); }
+  a { color: #a9abff; }
+</style></head>
+<body><div class="wrap">
+  <h1><img src="../icons/48.png" alt="">Inframe Camera</h1>
+  <p>Edit your webcam with your hands, live in your call.</p>
+  <ol>
+    <li>Open Google Meet, Zoom or Teams in Chrome.</li>
+    <li>In camera settings, pick <b>Inframe Camera</b>.</li>
+    <li>Pinch and hold to start. Swipe an open palm to switch effects. Hold a fist to stop.</li>
+  </ol>
+  <p>Reload the call tab after turning this on or off.</p>
+  <div class="row"><span>Offer Inframe Camera</span><input type="checkbox" class="sw" id="on"></div>
+  <p><a href="https://sujalpradhan.github.io/inframe/live/" target="_blank">Try it without a call</a></p>
+</div>
+<script src="popup.js"></script>
+</body></html>

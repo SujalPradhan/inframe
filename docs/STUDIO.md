@@ -243,3 +243,47 @@ popout (Pull it out of the frame), lens (Magnifier), grade (Day ↔ Night).
 - Share (`ui/share.js`): `S` = flash + thumbnail toast (click to download PNG); `C` records a 2D canvas mirroring the engine canvas each frame,
   then opens a result sheet (preview, Download, Share where `navigator.canShare({files})`). Exports (and only exports) carry a small
   "Made with Inframe" watermark.
+
+## Live camera mode (Inframe Live, v0.7+)
+Epic #28. The webcam is the video **and** the controller: tools edit you and your room, and the clean output goes
+to a video call (Chrome extension "Inframe Camera", or the `/live` page's output window + OBS Virtual Camera).
+```js
+await engine.loadCamera({ stream /*optional MediaStream*/, deviceId, width: 1280, height: 720, fps: 30,
+                          mirror: true /*engine space = selfie view*/, segment: true, hands: true, onProgress });
+await engine.ready;        // segmentation + hand tracking loaded (loadCamera resolves at the first frame)
+engine.source              // 'clip' | 'camera'
+engine.clip                // {id: 'camera', title: 'You', live: true}  (tools get onClip(entry) too)
+engine.tex.person          // R8 960x540, 1 = person (MediaPipe selfie segmenter ~30 Hz, colour-guided upsample)
+engine.tex.hands           // R8 480x270, 1 = a tracked hand (capsules along the landmarks, slightly dilated)
+engine.tex.depth           // camera mode: stand-in depth = person ~0.85 (near), room 0.08..0.38 (floor nearer at the bottom)
+engine.tex.plate           // camera mode: live background plate. rgb = the room behind you, learned wherever nobody is in
+                           // front of it; ALPHA = coverage (1 = seen clean, 0 = never seen: still shows whatever was there first)
+engine.plateMode           // 'live'
+engine.plateCoverage       // 0..1 share of the room seen clean (updated ~2x/s); engine.coverageGrid = 16x9 cells
+engine.outputStream({ fps: 30, mirrored: false })   // clean MediaStream (no overlays), 960x540; unmirrored = normal webcam
+engine.outputCanvas        // its 2D canvas (e.g. to show in a popup)
+engine.stopCamera()        // loadClip() also leaves camera mode
+engine.cameraMirrored, engine.cameraToVideo(lx, ly)
+```
+Standard uniforms add `sampler2D uPerson, uHands; float uLive` (1 in camera mode). No camera motion (`engine.motion.available`
+is false, matrices are identity); `engine.duration` is Infinity, `engine.motion.frameIndex` counts frames.
+Hands map 1:1 to the frame in camera mode (no REACH margin): the pinch point lands on your fingers in the image.
+
+**Tool rules in camera mode** (check `engine.source === 'camera'` or `uLive`):
+- **Keep the gesturing hand on top**: anything that freezes, erases, clones or covers pixels must let the live frame show
+  through where `uHands` is set (`mix(effect, live, texture(uHands, vUv).r)`), so the audience sees the hand do it.
+- People are the subject now: `uPerson` is the layer split (effects that belong "in the room" go behind the person:
+  `mix(roomEffect, input, person)`).
+- The output goes to other people: no flashing, keep it tasteful at 960x540, 30 fps on a laptop iGPU.
+- Text drawn in the air reads mirrored to the people on the call (the output is the true camera view). Prefer shapes.
+
+**Arming** (input): `engine.input.requireArm = true` makes hands do nothing until a pinch is held 0.5 s (release, then
+pinch again to act). One fist held 1 s disarms; `autoDisarmMs` disarms after inactivity; `pinchConfirmMs` delays pinch-down
+so a quick accidental pinch does nothing. `engine.input.armed`, `engine.input.setArmed(b)`, `hand.armHold` 0..1 (HUD ring),
+engine event `'arm'` {armed, reason}. Mouse is never gated. `fist-hold` gesture now carries `both: true` when both hands are fists.
+
+Harness: `studio/dev.html?live=1[&arm][&confirm=200][&view=person|plate|coverage|hands|depth]`. Cloud testing feeds a
+fake camera: `chromium --use-fake-device-for-media-stream --use-fake-ui-for-media-stream --use-file-for-fake-video-capture=cam.y4m`
+(make one from a clip: `ffmpeg -i site/clips/music/clip.mp4 -t 6 -vf "crop=960:540:0:0,scale=640:360,fps=30" -pix_fmt yuv420p cam.y4m`).
+Synthetic hands: `engine.input._ingest({landmarks: [[21 x {x,y,z}]], handednesses: [[{categoryName:'Left', score:1}]]})`
+(camera-normalised, unmirrored coords).

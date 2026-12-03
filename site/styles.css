@@ -460,3 +460,5 @@ body.showcase .coach,body.showcase .nudge{display:none!important}
 .sbtn{padding:11px 22px;border-radius:13px;font-weight:600;font-size:14px;transition:.25s}.sbtn:active{transform:scale(.96)}
 .sbtn.primary{background:var(--accent);color:#0a0b10}.sbtn.primary:hover{filter:brightness(1.1)}
 .sbtn.ghost{background:rgba(255,255,255,.08);border:1px solid var(--line2)}.sbtn.ghost:hover{background:rgba(255,255,255,.14)}
+.link .new{color:var(--a3);font-size:11px;margin-left:5px;letter-spacing:.02em}a.link{text-decoration:none;display:inline-block}
+@media(max-width:640px){.link .new{display:none}}

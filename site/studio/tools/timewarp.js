@@ -7,6 +7,10 @@
 //  * Echo (param, or swipe up / down): movers leave chromatic ghost trails (only where things differ from the
 //    clean plate AND from the live frame).
 //  * Palm-hold clears the delayed layers and returns the clip to normal speed.
+//  * LIVE CAMERA MODE (Inframe Live): nothing is ever seeked / paused / rate-changed (the video is a MediaStream).
+//    Rolling an open palm counter-clockwise = instant replay: the whole frame rewinds through the engine history ring
+//    (~3 s) with a subtle tape look; clockwise scrubs toward now. Stop rolling for ~1 s -> it plays forward at normal
+//    speed, then fades into live. Painted regions read the history too, with the live hand kept on top (uHands).
 import { createPaintMask, drawBrushCursor, brushRadius } from '../engine/brush.js';
 
 const SLOTS = 4;
@@ -16,11 +20,16 @@ const CLEAR_S = 0.45;
 const GHOSTS = 6;
 const SCRUB_S_PER_RAD = 2.4;
 const SCRUB_RESUME_S = 0.75;
+const REPLAY_HOLD_S = 1.0;       // live: stop rolling this long -> play forward
+const REPLAY_PLAY_S = 1.0;       // live: seconds of normal-speed playback before fading to live
+const REPLAY_OUT_S = 0.5;        // live: fade back to live
 
 const COMPOSITE_FS = `
 #include common
 #include history
-uniform sampler2D uInput, uMask, uPlate;
+uniform sampler2D uInput, uMask, uPlate, uHands;
+uniform float uLive;
+uniform float uRamt, uRago, uRwob;   // live replay: blend, frames ago, wobble 0..1
 uniform mat3 uM0, uM1, uM2, uM3;     // current uv -> slot uv (world lock)
 uniform vec4 uAgo;                   // frames ago per slot
 uniform vec4 uOrder;                 // rank per slot, -1 = empty
@@ -45,6 +54,32 @@ void main() {
            + texture(uPlate, vUv + vec2(0.0, px.y)).rgb + texture(uPlate, vUv - vec2(0.0, px.y)).rgb) * 0.2;
   vec3 lb = (live + texture(uInput, vUv + vec2(px.x, 0.0)).rgb + texture(uInput, vUv - vec2(px.x, 0.0)).rgb
            + texture(uInput, vUv + vec2(0.0, px.y)).rgb + texture(uInput, vUv - vec2(0.0, px.y)).rgb) * 0.2;
+
+  // ---- live instant replay: the whole frame comes from the history ring, with a gentle tape look
+  if (uRamt > 0.002) {
+    float w = uRwob;
+    float row = floor(vUv.y * 270.0);
+    float jit = hash12(vec2(row, floor(uTime * 30.0))) - 0.5;
+    float bandY = fract(-uTime * 0.18 * (0.5 + w));
+    float band = smoothstep(0.06, 0.0, abs(vUv.y - bandY)) * (0.25 + 0.75 * w);
+    vec2 ruv = vUv;
+    ruv.x += sin(vUv.y * 38.0 + uTime * 9.0) * 0.0009 * (0.3 + 1.4 * w) + jit * 0.0016 * (0.4 + w) + band * jit * 0.02;
+    float ca = 0.0012 + 0.0045 * w;
+    vec2 t1 = vec2(1.0 / 480.0, 0.0), t2 = vec2(0.0, 1.0 / 270.0);
+    float rr = historyAt(ruv + vec2(ca, 0.0), uRago).r;
+    vec3 gc = historyAt(ruv, uRago).rgb;
+    float bb = historyAt(ruv - vec2(ca, 0.0), uRago).b;
+    // upscale from 480 wide: light unsharp mask so it reads as soft film, not mush
+    float bl = (historyAt(ruv + t1, uRago).g + historyAt(ruv - t1, uRago).g
+              + historyAt(ruv + t2, uRago).g + historyAt(ruv - t2, uRago).g) * 0.25;
+    vec3 rp = vec3(rr, gc.g, bb) + (gc.g - bl) * 0.55;
+    rp = mix(rp, vec3(luma(rp)), 0.12);
+    rp *= 1.0 - 0.05 * (0.5 + 0.5 * sin(vUv.y * 540.0 * PI)) * (0.6 + w);
+    rp += (hash12(floor(vUv * vec2(480.0, 270.0)) + floor(uTime * 24.0) * 3.7) - 0.5) * 0.035;
+    rp += band * 0.05;
+    rp *= mix(1.0, 0.86, smoothstep(0.35, 1.0, length((vUv - 0.5) * vec2(1.0, 1.2))));
+    col = mix(col, clamp(rp, 0.0, 1.0), uRamt);
+  }
 
   // ---- echo: chromatic ghost trails behind movers
   if (uEcho > 0.003) {
@@ -82,6 +117,7 @@ void main() {
       vec4 mm = texture(uMask, mu);
       float raw = (i == 0 ? mm.r : i == 1 ? mm.g : i == 2 ? mm.b : mm.a) * inside01(mu);
       float m = smoothstep(0.0, 0.6, raw);
+      m *= 1.0 - uLive * smoothstep(0.15, 0.6, texture(uHands, vUv).r);   // live: the gesturing hand stays on top
       if (m <= 0.002) continue;
       float ago = uAgo[i];
       mat3 HM = i == 0 ? uH0 : i == 1 ? uH1 : i == 2 ? uH2 : uH3;
@@ -231,8 +267,15 @@ export default {
     const speed = { target: 1, cur: 1, active: false, a: { x: 0.35, y: 0.5 }, b: { x: 0.65, y: 0.5 }, start: 1, alpha: 0 };
 
     const now = () => performance.now() / 1000;
-    const fps = () => (engine.motion && engine.motion.fps) || 25;
+    const live = () => engine.source === 'camera';
+    // live mode: measured camera frame rate (history layers advance once per decoded frame)
+    let fpsEst = 30, lastVidT = 0, lastVidId = -1;
+    const fps = () => (live() ? fpsEst : ((engine.motion && engine.motion.fps) || 25));
     const dur = () => engine.duration || 1;
+    const maxAgo = () => Math.max(2, Math.min(engine.history.layers - 3, (engine.history.count || 1) - 2));
+    // live instant replay. pos / target are absolute frame ids (engine.frameId units); ago = newest - pos
+    const rp = { on: false, phase: 'scrub', pos: 0, target: 0, lastRoll: 0, playT: 0, amt: 0, wob: 0, prev: 0, ago: 0, hand: { x: 0.5, y: 0.5 }, outS: REPLAY_OUT_S };
+    const smooth01 = (a, b, x) => { const k = clamp((x - a) / (b - a), 0, 1); return k * k * (3 - 2 * k); };
 
     function ensure() {
       if (mask) return;
@@ -240,7 +283,7 @@ export default {
     }
 
     // ---------- time scrub (runs every frame through engine 'frame' so it works even without an active layer)
-    const onSeeked = () => { scrub.seeking = false; };
+    const onSeeked = () => { if (!live()) scrub.seeking = false; };
     engine.video.addEventListener('seeked', onSeeked);
 
     function startScrub() {
@@ -258,9 +301,56 @@ export default {
     }
     const wrapT = (t) => ((t % dur()) + dur()) % dur();
 
+    function rollLive(frames, hand) {            // frames < 0 = back in time
+      const newest = engine.frameId;
+      if (!rp.on || rp.phase === 'out' || rp.amt < 0.02) {
+        const ago = rp.on ? newest - rp.pos : 0;   // keep the picture continuous when interrupting a fade
+        rp.pos = rp.target = newest - ago; rp.wob = 0; rp.prev = rp.pos;
+      }
+      rp.on = true; rp.phase = 'scrub'; rp.outS = REPLAY_OUT_S;
+      rp.target = clamp(rp.target + frames, newest - maxAgo(), newest);
+      rp.lastRoll = now();
+      if (hand) rp.hand = hand;
+    }
+    function endReplay(fast) { if (rp.on && rp.phase !== 'out') { rp.phase = 'out'; rp.outS = fast ? CLEAR_S : REPLAY_OUT_S; } }
+    function updateLive(dt) {
+      const t = now(), newest = engine.frameId;
+      if (newest !== lastVidId) {
+        if (lastVidId >= 0 && t > lastVidT) fpsEst += (clamp((newest - lastVidId) / (t - lastVidT), 8, 60) - fpsEst) * 0.1;
+        lastVidId = newest; lastVidT = t;
+      }
+      if (!rp.on) { rp.amt = 0; return; }
+      const lo = newest - maxAgo();
+      if (rp.phase === 'scrub') {
+        rp.target = clamp(rp.target, lo, newest);
+        rp.pos += (rp.target - rp.pos) * (1 - Math.exp(-dt * 10));
+        if (t - rp.lastRoll > REPLAY_HOLD_S && Math.abs(rp.target - rp.pos) < 1) { rp.phase = 'play'; rp.playT = 0; }
+        else if (rp.target >= newest - 0.5 && newest - rp.pos < 1) rp.phase = 'out';
+      } else if (rp.phase === 'play') {
+        rp.pos += fpsEst * dt; rp.target = rp.pos; rp.playT += dt;
+        if (rp.playT > REPLAY_PLAY_S || rp.pos >= newest) rp.phase = 'out';
+      }
+      rp.pos = clamp(rp.pos, lo, newest);
+      rp.ago = newest - rp.pos;
+      const vel = (rp.pos - rp.prev) / Math.max(dt, 1e-3) / fpsEst;   // 1 = normal speed
+      rp.prev = rp.pos;
+      const tw = clamp(Math.abs(vel - (rp.phase === 'play' ? 1 : 0)) / 3, 0, 1);
+      rp.wob += (tw - rp.wob) * (1 - Math.exp(-dt * 8));
+      if (rp.phase === 'out') { rp.amt -= dt / rp.outS; if (rp.amt <= 0) { rp.amt = 0; rp.on = false; } }
+      else rp.amt += (1 - rp.amt) * (1 - Math.exp(-dt * 14)) + 0.0001;
+      rp.amt = clamp(rp.amt, 0, 1);
+    }
+
     function update(dt) {
       const t = now();
       dt = Math.min(dt || 0.016, 0.1);
+      if (live()) {
+        updateLive(dt);
+        echoCur += (P('echo') - echoCur) * (1 - Math.exp(-dt * 6));
+        if (Math.abs(echoCur - P('echo')) < 0.002) echoCur = P('echo');
+        if (clearing && t - clearing > CLEAR_S) finishClear();
+        return;
+      }
       // scrub easing
       if (scrub.on) {
         scrub.cur += (scrub.target - scrub.cur) * (1 - Math.exp(-dt * 12));
@@ -362,7 +452,7 @@ export default {
       params,
       setParam(id, v) { set(id, v); },
       activate() { const t = now() + 1; slots.forEach((s) => { if (s.used) s.rimUntil = t; }); },
-      deactivate() { endStroke(); stopScrub(); speed.active = false; },
+      deactivate() { endStroke(); stopScrub(); speed.active = false; if (rp.phase === 'scrub') { rp.phase = 'play'; rp.playT = 0; } },
       onPointer(ev) {
         if (ev.type === 'down') startStroke(ev);
         else if (ev.type === 'move') paint(ev);
@@ -376,6 +466,7 @@ export default {
             else if (ev.dir === 'down') set('echo', 0);
             break;
           case 'roll': {
+            if (live()) { rollLive(ev.delta * SCRUB_S_PER_RAD * fpsEst, { x: ev.x, y: ev.y }); break; }
             if (!scrub.on) startScrub();
             scrub.target += ev.delta * SCRUB_S_PER_RAD;
             scrub.lastRoll = now();
@@ -384,6 +475,7 @@ export default {
           }
           case 'wheel': {
             if (ev.shift || ev.ctrl) {
+              if (live()) { rollLive(-ev.delta * 0.35 * fpsEst, { x: ev.x, y: ev.y }); break; }
               if (!scrub.on) startScrub();
               scrub.target += -ev.delta * 0.35;
               scrub.lastRoll = now() + 0.35;
@@ -394,17 +486,19 @@ export default {
             break;
           }
           case 'twohand-start':
+            if (live()) break;                      // no playback rate on a live stream
             speed.active = true; speed.start = speed.target;
             speed.a = ev.a; speed.b = ev.b; sizeAtTwohand = P('size');
             break;
           case 'twohand-move':
+            if (live()) break;
             speed.a = ev.a; speed.b = ev.b;
             speed.target = clamp(speed.start / Math.max(0.2, ev.scale), 0.125, 3);
             break;
           case 'twohand-end': speed.active = false; break;
         }
       },
-      isActiveLayer() { return !!mask && (clearing > 0 || slots.some((s) => s.used)) || echoCur > 0.01 || P('echo') > 0.01; },
+      isActiveLayer() { return rp.on || !!mask && (clearing > 0 || slots.some((s) => s.used)) || echoCur > 0.01 || P('echo') > 0.01; },
       render(c) {
         const t = now();
         let fade = 1;
@@ -412,27 +506,32 @@ export default {
         cue += ((engine.activeToolId === 'timewarp' ? 1 : 0) - cue) * Math.min(1, c.dt * 6);
         if (cue < 0.002) cue = 0;
         const k = fps();
-        const fi = engine.motion.frameIndex;
+        const lv = live();
+        const fi = lv ? 0 : engine.motion.frameIndex;
+        const histMax = engine.history.layers - 3;
+        const ago = (d) => Math.min(d * k, histMax);
         const u = {
+          uRamt: lv && rp.on ? rp.amt * smooth01(0.4, 6, rp.ago) : 0, uRago: Math.max(0, rp.ago), uRwob: rp.wob,
+          uLive: lv ? 1 : 0, uHands: lv ? engine.tex.hands : c.input,
           uInput: c.input, uPlate: engine.tex.plate,
           uMask: mask ? mask.tex : c.input,
-          uAgo: slots.map((s) => s.delay * k),
+          uAgo: slots.map((s) => ago(s.delay)),
           uOrder: mask ? ranks() : [-1, -1, -1, -1],
           uRim: slots.map((s) => (s.used ? ease(clamp((s.rimUntil - t) / 0.9, 0, 1)) : 0)),
           uHue: slots.map((s) => delayHue(s.delay)),
           uFade: fade,
           uCue: cue, uFilm: P('film'),
-          uEcho: echoCur, uDecay: 0.8, uTrail: P('trail') * k, uTime: t,
+          uEcho: echoCur, uDecay: 0.8, uTrail: Math.min(P('trail') * k, histMax), uTime: t,
         };
         for (let i = 0; i < SLOTS; i++) {
           u['uM' + i] = mask ? mask.matrix(i) : IDENT;
-          const past = frameAgo(slots[i].delay * k);
-          u['uH' + i] = slots[i].used ? engine.motion.matrix(fi, past) : IDENT;
+          const past = lv ? 0 : frameAgo(slots[i].delay * k);
+          u['uH' + i] = slots[i].used && !lv ? engine.motion.matrix(fi, past) : IDENT;
         }
         const trailFrames = P('trail') * k;
         for (let g = 0; g < GHOSTS; g++) {
-          const past = frameAgo(trailFrames * (g + 1) / GHOSTS);
-          u['uE' + g] = echoCur > 0.003 ? engine.motion.matrix(fi, past) : IDENT;
+          const past = lv ? 0 : frameAgo(trailFrames * (g + 1) / GHOSTS);
+          u['uE' + g] = echoCur > 0.003 && !lv ? engine.motion.matrix(fi, past) : IDENT;
         }
         c.draw(prog(), u);
       },
@@ -440,7 +539,13 @@ export default {
         const p = engine.input.primary;
         const k = fps();
         // time dial while scrubbing
-        if (scrub.alpha > 0.01) {
+        if (live() && rp.on && rp.amt > 0.01) {
+          const h = rp.hand;
+          c.draw(c.program(DIAL_FS), {
+            uP: [h.x, 1 - h.y], uVideo: [W, H], uR: 92, uFrac: clamp(1 - rp.ago / maxAgo(), 0.001, 1), uTicks: 6,
+            uHue: 0.56, uAlpha: Math.min(1, rp.amt * 1.3), uHead: 1, uSweep: 1,
+          }, c.output, { blend: 'alpha' });
+        } else if (scrub.alpha > 0.01 && !live()) {
           const h = scrub.hand;
           const frac = wrapT(scrub.cur) / dur();
           c.draw(c.program(DIAL_FS), {
@@ -456,7 +561,7 @@ export default {
             uLine: speed.active ? speed.alpha : 0, uLog: lg, uAlpha: speed.alpha, uHue: lg < -0.05 ? 0.58 : lg > 0.05 ? 0.08 : 0.45,
           }, c.output, { blend: 'alpha' });
         }
-        if (!p || !p.present || scrub.on || speed.active) return;
+        if (!p || !p.present || scrub.on || speed.active || (rp.on && rp.amt > 0.05)) return;
         const d = painting ? painting.delay : pickDelay({ source: p.source, z: p.z });
         const hue = delayHue(d);
         const hc = hsv(hue, 0.32, 1);
@@ -469,15 +574,20 @@ export default {
           uHue: hue, uAlpha: 0.55, uHead: 1, uSweep: 1,
         }, c.output, { blend: 'alpha' });
       },
-      onClip() { ringFrame.fill(-1); finishClear(); },
+      onClip() {
+        ringFrame.fill(-1); finishClear();
+        rp.on = false; rp.amt = 0; lastVidId = -1;
+        scrub.on = false; scrub.alpha = 0; scrub.seeking = false; speed.target = speed.cur = 1; speed.active = false; ownsRate = false;
+      },
       reset() {
         endStroke();
         speed.target = 1; speed.active = false;
-        stopScrub();
+        endReplay(true);
+        if (!live()) stopScrub();
         set('echo', 0);
         if (!clearing && (slots.some((s) => s.used))) clearing = now();
       },
-      dispose() { try { engine.video.removeEventListener('seeked', onSeeked); } catch {} offFrame && offFrame(); stopScrub(); if (ownsRate) engine.setRate(1); },
+      dispose() { try { engine.video.removeEventListener('seeked', onSeeked); } catch {} offFrame && offFrame(); if (!live()) stopScrub(); if (ownsRate && !live()) engine.setRate(1); },
     };
     return inst;
   },

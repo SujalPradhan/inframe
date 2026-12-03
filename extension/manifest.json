@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Inframe Camera",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "Edit your webcam with your hands, live, in Google Meet, Zoom and Teams on the web. Pick \"Inframe Camera\" as your camera.",
   "icons": { "16": "icons/16.png", "48": "icons/48.png", "128": "icons/128.png" },
   "action": { "default_popup": "popup/popup.html", "default_title": "Inframe Camera" },

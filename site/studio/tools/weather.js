@@ -90,7 +90,8 @@ void main() {
 // ---------------------------------------------------------------------------------------------
 const WEATHER_FS = `
 #include common
-uniform sampler2D uInput, uDepth, uSurf, uFog, uBlur;
+uniform sampler2D uInput, uDepth, uSurf, uFog, uBlur, uPerson, uHands;
+uniform float uLive;        // camera mode: weather falls in the room behind you, the person is graded less
 uniform mat3 uFM;
 uniform float uRain, uSnow, uFogG, uWet, uAccK, uFogK;
 uniform float uTime, uAspect, uTR, uTS, uWindAcc, uWind;
@@ -186,15 +187,21 @@ void main() {
   vec2 p = uv * vec2(uAspect, 1.0);
   vec4 sf = texture(uSurf, uv);
   float rain = uRain, snow = uSnow;
+  float person = 0.0, hand = 0.0;
+  if (uLive > 0.5) {
+    person = smoothstep(0.2, 0.8, texture(uPerson, uv).r);
+    hand = smoothstep(0.1, 0.7, texture(uHands, uv).r);
+  }
+  float roomK = 1.0 - 0.6 * person;       // mood grade: the room takes it fully, you only a little
 
   // local ambient (soft taps) -> fog tint + particle lighting
   vec3 lb = textureLod(uBlur, uv, 2.2).rgb;
 
   // rain: darker, cooler, a little desaturated; wet surfaces catch light
   float g = luma(col);
-  col = mix(vec3(g), col, 1.0 - 0.32 * rain);
-  col *= mix(vec3(1.0), vec3(0.60, 0.74, 0.93), rain * 0.9);
-  col = mix(col, col * vec3(0.92, 0.98, 1.05) + 0.015, snow * 0.7);
+  col = mix(vec3(g), col, 1.0 - 0.32 * rain * roomK);
+  col *= mix(vec3(1.0), vec3(0.60, 0.74, 0.93), rain * 0.9 * roomK);
+  col = mix(col, col * vec3(0.92, 0.98, 1.05) + 0.015, snow * 0.7 * roomK);
   float wet = uWet * sf.b;
   col = col * (1.0 - 0.16 * wet) + col * col * wet * 0.5;
 
@@ -260,7 +267,9 @@ void main() {
       ss += snowLayer(p, z, float(i), D) * att;
     }
   }
-  float la = clamp(rs * 0.8 + sp * 1.6, 0.0, 1.0);
+  float front = 1.0 - 0.55 * person;      // camera: only a few soft drops/flakes in front of you
+  float la = clamp(rs * 0.8 + sp * 1.6, 0.0, 1.0) * front * (1.0 - hand);
+  ss *= front * (1.0 - hand);
   col = 1.0 - (1.0 - col) * (1.0 - pc * la);
   col = mix(col, vec3(0.95, 0.97, 1.0) * lum, clamp(ss, 0.0, 1.0) * 0.9);
   if (uDebug == 1) col = vec3(sf.r * 3.0, sf.b, sf.g);
@@ -505,7 +514,8 @@ export default {
         cue = Math.max(0, cue - dt * 1.6);
         wipeFlash = Math.max(0, wipeFlash - dt * 1.8);
         intE = ease(intE, P('intensity').value, 3, dt);
-        const amt = (v) => v * clamp(0.12 + 0.95 * intE + 0.35 * cue, 0, 1.15);
+        const calm = engine.source === 'camera' ? 0.8 : 1;      // live: calmer for an audience
+        const amt = (v) => v * calm * clamp(0.12 + 0.95 * intE + 0.35 * cue, 0, 1.15);
         rainE = ease(rainE, amt(P('rain').value), 2.2, dt);
         snowE = ease(snowE, amt(P('snow').value), 2.2, dt);
         fogGE = ease(fogGE, P('fog').value, 1.6, dt);
@@ -549,7 +559,8 @@ export default {
         c.draw(c.program(WEATHER_FS), {
           uInput: c.input, uBlur: blurT.tex, uSurf: surf[0].tex, uFog: fogT[0].tex, uFM: mask.matrix(0),
           uRain: rainE * clearK, uSnow: snowE * clearK, uFogG: fogGE * clearK, uWet: wetE * clearK, uAccK: clearK, uFogK: clearK,
-          uDebug: 0, uTR: TR, uTS: TS, uWindAcc: windAcc, uWind: windNow,
+          uLive: engine.source === 'camera' ? 1 : 0, uPerson: engine.tex.person || engine.tex.depth, uHands: engine.tex.hands || engine.tex.depth,
+          uDepth: engine.tex.depth, uDebug: 0, uTR: TR, uTS: TS, uWindAcc: windAcc, uWind: windNow,
         });
       },
       overlay(c) {

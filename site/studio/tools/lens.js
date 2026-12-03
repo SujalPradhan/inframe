@@ -19,6 +19,9 @@ uniform float uScan;      // 0..1 sweep progress (1 = finished)
 uniform vec2 uVel;        // lens velocity, video px per second (y-up)
 uniform float uMode;      // 0 = write the full frame (video res), 1 = overlay on screen at canvas res
 uniform vec2 uSrcSize;    // source texture size in px
+uniform float uLive;      // 1 in camera mode (Inframe Live)
+uniform float uLow;       // 1 when engine.quality is 'low'
+uniform sampler2D uHands; // camera mode: 1 = a tracked hand
 const vec2 SZ = vec2(960.0, 540.0);
 vec3 tap(vec2 q) { return texture(uInput, q / SZ).rgb; }
 // Catmull-Rom bicubic through 9 bilinear fetches: crisp magnification instead of blocky or mushy bilinear
@@ -46,6 +49,15 @@ vec3 cubic(vec2 q) {
   return clamp(r, 0.0, 1.0);
 }
 float dep(vec2 q) { return texture(uDepth, q / SZ).r; }
+float hmask(vec2 q) {
+  vec2 e = 5.0 / SZ, u = q / SZ;
+  return (texture(uHands, u).r * 2.0 + texture(uHands, u + vec2(e.x, 0.0)).r + texture(uHands, u - vec2(e.x, 0.0)).r
+        + texture(uHands, u + vec2(0.0, e.y)).r + texture(uHands, u - vec2(0.0, e.y)).r) / 6.0;
+}
+vec3 blur5(vec2 q) {
+  vec2 e = vec2(3.0);
+  return (tap(q) * 2.0 + tap(q + vec2(e.x, 0.0)) + tap(q - vec2(e.x, 0.0)) + tap(q + vec2(0.0, e.y)) + tap(q - vec2(0.0, e.y))) / 6.0;
+}
 void main() {
   vec2 px = vUv * SZ;
   float pxs = SZ.x / uSrcSize.x;                  // video px per output px (1 at video res, < 1 on screen)
@@ -64,7 +76,8 @@ void main() {
   float sd = length(px - sc) / R;
   float shadow = (1.0 - smoothstep(0.78, 1.32, sd)) * 0.5 * uAlpha;
   float tight = (1.0 - smoothstep(0.96, 1.08, length(px - uC - vec2(1.0, -3.0)) / R)) * 0.25 * uAlpha;
-  col *= 1.0 - clamp(shadow + tight, 0.0, 0.7);
+  float hOn = uLive > 0.5 ? texture(uHands, vUv).r : 0.0;     // the real hand stays on top of the glass
+  col *= 1.0 - clamp(shadow + tight, 0.0, 0.7) * (1.0 - hOn);
 
   if (rr < 1.05) {
     // flat magnification across the whole interior (what you see is exactly zoom x what is under it),
@@ -83,6 +96,8 @@ void main() {
     float dc = dep(q);
     float dg = abs(dep(q + vec2(2.5, 0.0)) - dep(q - vec2(2.5, 0.0))) + abs(dep(q + vec2(0.0, 2.5)) - dep(q - vec2(0.0, 2.5)));
     float ca = (0.002 + 0.012 * rim) * (0.6 + 0.9 * dc) + min(dg, 0.3) * 0.05 * enh;
+    if (uLive > 0.5) ca = 0.0012 + 0.006 * rim;      // stand-in depth means nothing on a webcam; keep the fringe clean
+    if (uLow > 0.5) ca = 0.0;
 
     vec2 qw = q;
 
@@ -93,13 +108,26 @@ void main() {
     }
     // contrast-adaptive sharpening (CAS-style) on the bicubic result, in SOURCE pixels: sharpens real
     // edges without ringing or amplifying compression blocks
-    vec3 n1 = cubic(qw + vec2(1.0, 0.0)), n2 = cubic(qw - vec2(1.0, 0.0)), n3 = cubic(qw + vec2(0.0, 1.0)), n4 = cubic(qw - vec2(0.0, 1.0));
+    vec3 n1, n2, n3, n4;
+    if (uLow > 0.5) { n1 = tap(qw + vec2(1.0, 0.0)); n2 = tap(qw - vec2(1.0, 0.0)); n3 = tap(qw + vec2(0.0, 1.0)); n4 = tap(qw - vec2(0.0, 1.0)); }
+    else { n1 = cubic(qw + vec2(1.0, 0.0)); n2 = cubic(qw - vec2(1.0, 0.0)); n3 = cubic(qw + vec2(0.0, 1.0)); n4 = cubic(qw - vec2(0.0, 1.0)); }
     vec3 mn = min(c, min(min(n1, n2), min(n3, n4)));
     vec3 mx = max(c, max(max(n1, n2), max(n3, n4)));
     vec3 amp = sqrt(clamp(min(mn, 2.0 - mx) / max(mx, vec3(1e-4)), 0.0, 1.0));
-    vec3 w = -amp * mix(0.11, 0.2, enh);
+    vec3 w = -amp * (uLive > 0.5 ? mix(0.15, 0.225, enh) : mix(0.11, 0.2, enh));   // webcams are soft: sharpen a little more (stay under 0.25)
     vec3 lc = (c + (n1 + n2 + n3 + n4) * w) / (1.0 + 4.0 * w);
     lc = clamp(lc, 0.0, 1.0);
+    if (uLive > 0.5) {
+      // do not magnify the hand holding the loupe: where the magnified sample lands on the hand mask, fall back
+      // to a softer, much weaker zoom (a blurred, near 1x view) instead of a giant finger
+      float hm = hmask(q);
+      float k2 = mix(k, 1.0, 0.65);
+      vec2 q2 = uC + d * k2;
+      float hm2 = hmask(q2);
+      vec3 cf = blur5(q2);
+      float hw = smoothstep(0.1, 0.65, max(hm, hm2 * 0.8));
+      lc = mix(lc, cf, hw);
+    }
     // enhance: slight contrast + vibrance
     lc = (lc - 0.5) * (1.0 + 0.06 * enh) + 0.5;
     float l = luma(lc);
@@ -136,6 +164,18 @@ void main() {
     float edgePx = abs(dist - R);
     lc = mix(lc, vec3(0.04, 0.05, 0.07), (1.0 - smoothstep(0.0, 1.4 * aa, edgePx - 0.3)) * 0.55);
     lc += vec3(1.0) * (1.0 - smoothstep(0.0, 1.1 * aa, abs(dist - R + 2.2))) * 0.3 * (0.4 + 0.6 * max(ld, 0.0));
+    if (uLive > 0.5) {
+      // clean glass rim, readable at 960x540: a bright bevel band with a dark outer keyline and a soft halo
+      float rw = 5.0;
+      float inBand = smoothstep(R - rw - aa, R - rw + aa, dist) * (1.0 - smoothstep(R - aa, R, dist));
+      float lit = 0.55 + 0.45 * ld;
+      vec3 glass = mix(vec3(0.62, 0.72, 0.8), vec3(1.0), clamp(lit, 0.0, 1.0));
+      lc = mix(lc, glass, inBand * 0.72);
+      lc = mix(lc, vec3(0.03, 0.04, 0.06), (1.0 - smoothstep(0.0, 1.6 * aa, abs(dist - R + 0.9))) * 0.75);
+      lc += vec3(1.0) * (1.0 - smoothstep(0.0, 1.2 * aa, abs(dist - R + rw))) * 0.28;
+      // the real hand on top of the rim (the audience sees the hand hold the loupe)
+      lc = mix(lc, src, hOn * smoothstep(0.7, 0.9, rr));
+    }
     float cover = 1.0 - smoothstep(R - aa, R + aa * 0.6, dist);
     col = mix(col, lc, cover * uAlpha);
   }
@@ -238,6 +278,10 @@ export default {
     let zoomSm = P('zoom'), zoomAtStart = 2;
     let scan = 1, enhPrev = 1, savedIn = null, savedOut = null, savedFrame = -1, lastVel = [0, 0];
     let savedU = null;
+    let pinUntil = 0, pinSpan = 1;   // camera mode: the loupe stays where you left it for a few seconds
+    const live = () => engine.source === 'camera';
+    const PIN_HOLD = 4.0, PIN_FADE = 1.2;
+    const pin = () => { if (live()) { pinSpan = PIN_HOLD + PIN_FADE; pinUntil = now() + pinSpan; } };
     let lastT = 0, pulse = 0, gauge = 0.5, gaugeKnown = false;
     let depthT = null;   // 1x1 float target holding the depth under the lens, read back never; used by the overlay shader
 
@@ -258,8 +302,8 @@ export default {
           held = true; pulse = 1;
         } else if (ev.type === 'move' && held) target = [ev.x, ev.y];
         else if (ev.type === 'up') {
-          if (!ev.cancelled) held = false;
-          else if (!twohand) held = false;
+          if (!ev.cancelled) { if (held) pin(); held = false; }
+          else if (!twohand) { if (held) pin(); held = false; }
         }
       },
       onGesture(ev) {
@@ -271,22 +315,27 @@ export default {
           params[0].value = clamp(zoomAtStart * ev.scale, params[0].min, params[0].max);
           target = [ev.center.x, ev.center.y];
         } else if (ev.type === 'twohand-end') {
-          twohand = false; held = false;
+          twohand = false; held = false; pin();
         } else if (ev.type === 'wheel') {
           const p = params[0];
           p.value = clamp(p.value * Math.pow(1.1, -ev.delta), p.min, p.max);
           const h = engine.input.primary;
           if (alpha < 0.05 && h) { pos = [h.x, h.y]; target = [h.x, h.y]; vel = [0, 0]; }
           wheelUntil = now() + 1.6;
-        } else if (ev.type === 'palm-hold') { held = false; wheelUntil = 0; }
+        } else if (ev.type === 'palm-hold') { held = false; wheelUntil = 0; pinUntil = 0; }
       },
-      isActiveLayer() { return alpha > 0.004 || held || twohand || now() < wheelUntil; },
+      isActiveLayer() { return alpha > 0.004 || held || twohand || now() < wheelUntil || now() < pinUntil; },
       render(c) {
         const t = now();
         const dt = lastT ? Math.min(0.05, t - lastT) : 1 / 60;
         lastT = t;
-        const want = held || twohand || t < wheelUntil;
-        alpha += ((want ? 1 : 0) - alpha) * (1 - Math.exp(-dt * (want ? 16 : 5.5)));
+        const pinLeft = live() ? pinUntil - t : 0;
+        if (held || twohand) pinUntil = 0;
+        const pinned = !(held || twohand) && pinLeft > 0 && t >= wheelUntil;
+        const want = held || twohand || t < wheelUntil || pinLeft > 0;
+        // pinned: full strength for a few seconds, then ease out over ~1 s
+        const aT = pinned ? clamp(pinLeft / PIN_FADE, 0, 1) : (want ? 1 : 0);
+        alpha += (aT - alpha) * (1 - Math.exp(-dt * (want ? (pinned ? 9 : 16) : 5.5)));
         if (!want && alpha < 0.004) alpha = 0;
         appear += ((want ? 1 : 0) - appear) * (1 - Math.exp(-dt * (want ? 11 : 4)));
         const hnd = engine.input.primary;
@@ -303,6 +352,7 @@ export default {
         const lensU = {
           uC: [pos[0] * W, (1 - pos[1]) * H], uR: P('size') * s, uAlpha: ease(clamp(alpha, 0, 1)),
           uZoom: zoomSm, uEnh: P('enhance'), uEnhPrev: enhPrev, uScan: scan, uVel: vel, uMode: 0, uSrcSize: [W, H],
+          uLive: live() ? 1 : 0, uLow: engine.quality === 'low' ? 1 : 0,
         };
         c.draw(c.program(LENS_FS), { uInput: c.input, ...lensU });
         savedIn = c.input; savedOut = c.output.tex; savedFrame = c.frameId; savedU = lensU;
@@ -316,7 +366,7 @@ export default {
           // crisp on hi-dpi screens instead of being bilinear-stretched from 960x540
           c.draw(c.program(LENS_FS), { uInput: savedIn, ...savedU, uMode: 1, uSrcSize: [c.output.w, c.output.h] }, c.output, { blend: 'none' });
         }
-        if (alpha > 0.01) {
+        if (alpha > 0.01 && !live()) {
           // depth under the lens centre: sampled on the GPU in the gauge shader, so smooth it on the CPU
           // with a coarse estimate of motion only (the shader reads the real texture)
           c.draw(c.program(GAUGE_FS), {
@@ -332,7 +382,7 @@ export default {
           }, c.output, { blend: 'alpha' });
         }
       },
-      reset() { held = false; twohand = false; wheelUntil = 0; },
+      reset() { held = false; twohand = false; wheelUntil = 0; pinUntil = 0; },
       dispose() {},
     };
     return inst;

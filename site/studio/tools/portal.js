@@ -255,7 +255,8 @@ export default {
     let livePool = [];  // clips offered as destinations in camera mode
     const isLive = () => engine.source === 'camera';
     const pool = () => (isLive() && livePool.length > 1 ? livePool : clips);
-    const clipsBase = new URL('../../', import.meta.url);
+    // the Inframe Camera extension ships without clips and points this at the public site
+    const clipsBase = new URL(globalThis.INFRAME_CLIPS_BASE || '../../', import.meta.url);
     const clipsP = fetch(new URL('clips/clips.json', clipsBase)).then((r) => r.json()).then((list) => {
       clips = list.filter((c) => c && c.src && !String(c.id).startsWith('_')).map((c) => ({ id: c.id, title: c.title, src: new URL(c.src, clipsBase).href }));
       // live camera mode: calm, good-looking call backgrounds first (the order is also the roll order)

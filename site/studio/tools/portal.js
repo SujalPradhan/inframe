@@ -20,6 +20,7 @@ const CLOSE_DIST = 34;              // px: end meets start
 const MIN_LOOP_LEN = 230;           // px of stroke before a loop counts
 const MIN_DIM = 54;                 // px bbox side of a valid loop
 const HUES = [0.52, 0.80, 0.09];    // cyan, magenta, amber
+const LIVE_ORDER = ['nature', 'city', 'night', 'travel', 'music', 'edtech'];
 const ROLL_STEP = 0.55;             // rad of wrist roll per clip change
 
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
@@ -39,7 +40,8 @@ void main() {
 
 const COMPOSITE_FS = `
 #include common
-uniform sampler2D uInput, uDepth;
+uniform sampler2D uInput, uDepth, uPerson, uHands;
+uniform float uLive, uFlip;   // live camera mode: portal sits behind the person, hands on top; uFlip mirrors the content so it reads right on the call
 uniform sampler2D uV0, uV1, uV2, uV3;
 uniform int uCount;
 uniform vec2 uC[4];      // centre, GL px
@@ -86,6 +88,7 @@ void main() {
   vec2 res = vec2(960.0, 540.0);
   vec2 p = vUv * res;
   float sceneD = texture(uDepth, vUv).r;
+  bool isLv = uLive > 0.5;
 
   // 1) gravitational pull of the scene toward each portal rim
   vec2 disp = vec2(0.0);
@@ -99,7 +102,7 @@ void main() {
     float r = length(q);
     if (r > R + 0.8) continue;
     float w = exp(-pow((r - R - 0.10) / 0.24, 2.0));
-    float amp = (7.0 + 14.0 * uS[i].z + 9.0 * (1.0 - uT[i].x)) * smoothstep(0.0, 0.25, R);
+    float amp = (7.0 + 14.0 * uS[i].z + 9.0 * (1.0 - uT[i].x)) * smoothstep(0.0, 0.25, R) * (isLv ? 0.45 : 1.0);
     disp -= normalize(d + 1e-4) * w * amp / res;
   }
   vec3 col = texture(uInput, vUv + disp).rgb;
@@ -109,7 +112,7 @@ void main() {
     if (i >= uCount) break;
     float R = uS[i].x;
     if (R < 0.01) continue;
-    float thr = uS[i].y, flash = uS[i].z, seed = uS[i].w;
+    float thr = uS[i].y, flash = uS[i].z * (isLv ? 0.5 : 1.0), seed = uS[i].w;
     float open = uT[i].x, hov = uT[i].y, live = uT[i].z, zoom = uT[i].w;
     vec2 rad = uR[i];
     vec2 d = p - uC[i];
@@ -119,7 +122,7 @@ void main() {
     if (r > R + 1.0) continue;
 
     // depth occlusion: things nearer than the surface the portal was drawn on stay in front
-    float vis = 1.0 - smoothstep(thr, thr + 0.07, sceneD);
+    float vis = isLv ? 1.0 : 1.0 - smoothstep(thr, thr + 0.07, sceneD);
 
     float px = 1.0 / min(rad.x, rad.y);
     vec2 qd = q / max(r, 1e-3);
@@ -139,7 +142,7 @@ void main() {
       float rr = min(r / max(edge, 0.05), 1.0);
       float tw = uSwirl * (0.20 * rr * rr + 0.70 * smoothstep(0.6, 1.0, rr)) * (0.8 + 0.2 * sin(uTime * 0.8 + seed * 5.0));
       tw += (1.0 - open) * 6.0 * (1.0 - 0.5 * rr) + flash * 3.2 * (1.0 - rr);
-      vec2 dd = rot2(d, tw);
+      vec2 dd = rot2(vec2(d.x * (1.0 - 2.0 * uFlip), d.y), tw);
       vec2 g = uK[i] + dd / res * zoom;
       vec2 par = uView * vec2(0.060, 0.042) * uParallax;
       float d0 = vidDepth(i, g);
@@ -172,7 +175,7 @@ void main() {
     float band = smoothstep(-0.30, -0.02, dr) * (1.0 - smoothstep(-0.02, 0.03, dr));
     float streak = band * (0.30 + 0.70 * arms) * (0.45 + 0.9 * n2);
     float spk = sparks(q, r, edge, uTime, seed, 44.0, 0.55, px) + sparks(q, r, edge, uTime + 3.7, seed + 2.0, 27.0, 0.85, px);
-    float en = 0.55 + 0.6 * uEnergy;
+    float en = (0.55 + 0.6 * uEnergy) * (isLv ? 0.7 : 1.0);
     float boost = 1.0 + 0.7 * hov + 3.0 * (1.0 - open) + 1.2 * flash;
     rimAdd += hot * core * 1.35 * boost * (0.7 + 0.6 * n1);
     rimAdd += hcol * (halo * 0.75 * (0.6 + 0.8 * n1) + inner * 0.45 + streak * 0.95) * en * (1.0 + 0.5 * hov + flash);
@@ -180,6 +183,12 @@ void main() {
     float fadeIn = smoothstep(0.0, 0.25, R);
     rimAdd *= fadeIn * vis;
     col = 1.0 - (1.0 - col) * (1.0 - clamp(rimAdd, 0.0, 1.0));
+  }
+  if (isLv) {
+    // the window is a hole in the WALL: the person (and the hand doing the drawing) stay in front of it
+    vec3 live0 = texture(uInput, vUv).rgb;
+    col = mix(col, live0, smoothstep(0.1, 0.9, texture(uPerson, vUv).r));
+    col = mix(col, live0, smoothstep(0.1, 0.7, texture(uHands, vUv).r));
   }
   outColor = vec4(col, 1.0);
 }`;
@@ -243,9 +252,15 @@ export default {
 
     // ---------------------------------------------------------------- clips + videos
     let clips = [];     // [{id, title, src(absolute)}]
+    let livePool = [];  // clips offered as destinations in camera mode
+    const isLive = () => engine.source === 'camera';
+    const pool = () => (isLive() && livePool.length > 1 ? livePool : clips);
     const clipsBase = new URL('../../', import.meta.url);
     const clipsP = fetch(new URL('clips/clips.json', clipsBase)).then((r) => r.json()).then((list) => {
       clips = list.filter((c) => c && c.src && !String(c.id).startsWith('_')).map((c) => ({ id: c.id, title: c.title, src: new URL(c.src, clipsBase).href }));
+      // live camera mode: calm, good-looking call backgrounds first (the order is also the roll order)
+      const rank = (id) => { const i = LIVE_ORDER.indexOf(id); return i < 0 ? 99 : i; };
+      livePool = clips.filter((c) => rank(c.id) < 99).sort((a, b) => rank(a.id) - rank(b.id));
     }).catch((e) => console.warn('[portal] clips.json failed', e));
 
     const vids = new Map();   // clip id -> {id, video, tex, ref, ready, dirty, fade, lastUsed, timer, dead}
@@ -307,19 +322,20 @@ export default {
 
     function pickClip(skipPortal) {
       const main = mainClipId();
-      const cand = clips.filter((c) => c.id !== main);
-      if (!cand.length) return clips[0]?.id ?? null;
+      const cl = pool();
+      const cand = cl.filter((c) => c.id !== main);
+      if (!cand.length) return cl[0]?.id ?? null;
       const used = new Set(portals.filter((p) => p !== skipPortal && p.dir > 0).map((p) => p.clipId));
-      const mi = clips.findIndex((c) => c.id === main);
-      for (let k = 1; k <= clips.length; k++) {
-        const c = clips[(mi + k + clips.length) % clips.length];
+      const mi = cl.findIndex((c) => c.id === main);
+      for (let k = 1; k <= cl.length; k++) {
+        const c = cl[(mi + k + cl.length) % cl.length];
         if (c.id !== main && !used.has(c.id)) return c.id;
       }
       return cand[0].id;
     }
     function nextClipId(cur, dir) {
       const main = mainClipId();
-      const list = clips.filter((c) => c.id !== main);
+      const list = pool().filter((c) => c.id !== main);
       if (list.length < 2) return cur;
       const i = list.findIndex((c) => c.id === cur);
       return list[(i + dir + list.length * 4) % list.length].id;
@@ -375,6 +391,7 @@ export default {
 
     // ---------------------------------------------------------------- depth probe (single tiny readback on create/move end)
     function sampleDepth(p) {
+      if (isLive()) return 0.6;   // person mask handles occlusion in camera mode
       ensure();
       const g = geom(p);
       const pts = [];
@@ -620,7 +637,8 @@ export default {
         // viewer parallax from the hand (or a gentle idle sway)
         const pr = engine.input.primary;
         let vx = Math.sin(t * 0.37) * 0.25, vy = Math.cos(t * 0.29) * 0.18;
-        if (pr && pr.present) { vx = (pr.x - 0.5) * 2; vy = -(pr.y - 0.5) * 2; }
+        if (isLive()) { vx = Math.sin(t * 0.45) * 0.55; vy = Math.cos(t * 0.33) * 0.3; }
+        else if (pr && pr.present) { vx = (pr.x - 0.5) * 2; vy = -(pr.y - 0.5) * 2; }
         const kv = 1 - Math.exp(-dt * 5);
         view[0] += (vx - view[0]) * kv; view[1] += (vy - view[1]) * kv;
 
@@ -691,7 +709,7 @@ export default {
           uInput: c.input, uCount: n,
           uC: C, uR: R, uRot: ROT, uS: S, uT: T, uK: K, uHue: HUE,
           uV0: texs[0] || blank, uV1: texs[1] || blank, uV2: texs[2] || blank, uV3: texs[3] || blank,
-          uView: view, uSwirl: P('swirl'), uEnergy: P('energy'), uParallax: P('parallax'),
+          uView: view, uLive: isLive() ? 1 : 0, uFlip: isLive() && engine.cameraMirrored ? 1 : 0, uSwirl: P('swirl'), uEnergy: P('energy'), uParallax: P('parallax'),
         });
       },
 

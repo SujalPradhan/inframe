@@ -143,9 +143,44 @@ canvas { display: block; width: 100%; height: 100%; }
 .row { display: flex; align-items: center; gap: 6px; margin-top: 6px; color: #a9abb8; font-size: 11px; }
 select { flex: 1; min-width: 0; background: rgba(255,255,255,.06); color: #ececf1; border: 1px solid rgba(255,255,255,.1); border-radius: 7px; padding: 3px 4px; font: inherit; }
 label { display: flex; align-items: center; gap: 5px; cursor: pointer; }
+.tips { margin-top: 6px; padding: 5px 8px; border-radius: 8px; background: rgba(139,141,255,.1); color: #c9caf5; font-size: 11px; display: flex; gap: 6px; align-items: center; min-height: 28px; }
+.tips b { flex: none; width: 5px; height: 5px; border-radius: 50%; background: #8b8dff; box-shadow: 0 0 6px #8b8dff; }
+.tips span { transition: opacity .25s, transform .25s; display: block; }
+.tips.out span { opacity: 0; transform: translateY(3px); }
+.tips.gone { display: none; }
+.note { margin-top: 6px; color: #8d8fa0; font-size: 10.5px; }
 .badge { position: absolute; top: 6px; left: 6px; padding: 2px 7px; border-radius: 99px; background: rgba(120,190,255,.9); color: #081018; font-size: 10px; font-weight: 700; display: none; }
 .badge.on { display: block; }
 `;
+
+// One compact rotating tip for the first few uses. A "use" = armed, then an effect actually touched (pointer down).
+// Stored in the page's localStorage as inframe.ext.tips = {uses}; the line disappears after 3 uses.
+const TIPS = [
+  'Pinch and hold for half a second to start.',
+  'Swipe an open palm left or right to switch effects.',
+  'Hold your palm still to clear this effect.',
+  'Hold a fist for a second to stop.',
+  'Both palms: reset all. Both fists: freeze the frame.',
+];
+function coachTips(engine, el) {
+  const span = el.querySelector('span');
+  let t = store.get('ext.tips', null);
+  let uses = Math.max(0, +(t && t.uses) || 0);
+  if (uses >= 3) { el.classList.add('gone'); return; }
+  let i = 0, armedUsed = false;
+  const show = () => {
+    el.classList.add('out');
+    setTimeout(() => { span.textContent = TIPS[i++ % TIPS.length]; el.classList.remove('out'); }, 250);
+  };
+  span.textContent = TIPS[i++];
+  const timer = setInterval(show, 4000);
+  engine.on('arm', (e) => { if (e.armed) armedUsed = false; });
+  engine.on('input', (e) => {
+    if (e.type !== 'down' || e.source !== 'hand' || !engine.input.armed || armedUsed) return;
+    armedUsed = true; uses++; store.set('ext.tips', { uses });
+    if (uses >= 3) { clearInterval(timer); el.classList.add('gone'); }
+  });
+}
 
 function createPanel() {
   const host = document.createElement('div');
@@ -160,7 +195,8 @@ function createPanel() {
       <div class="preview"><canvas></canvas><span class="badge">Frame frozen</span><div class="hint"></div></div>
       <div class="dock"></div>
       <div class="row"><select class="cam" title="Real camera"></select><label><input type="checkbox" class="mirror"> Mirror</label></div>
-      <div class="row">Only you see this panel. Swipe an open palm to switch.</div>
+      <div class="tips"><b></b><span></span></div>
+      <div class="note">Only you see this panel.</div>
     </div>
   </div>`;
   const $ = (s) => root.querySelector(s);
@@ -236,6 +272,7 @@ function createPanel() {
       mir.checked = api.mirrored;
       mir.onchange = () => api.onMirror?.(mir.checked);
       queueMicrotask(() => { mir.checked = api.mirrored; });
+      coachTips(engine, $('.tips'));
     },
   };
   return api;

@@ -123,3 +123,62 @@ input[type=checkbox]:checked{background:var(--a1)}input[type=checkbox]:checked::
   .bar .btn.sm{padding:7px 11px;font-size:12.5px}.bar .btn kbd{display:none}
 }
 @media (prefers-reduced-motion:reduce){*{animation-duration:.01s!important;transition-duration:.01s!important}}
+
+/* first-call gesture coach: lower-left of the picture, clear of the face and the dock */
+.coach{position:absolute;left:14px;bottom:98px;z-index:3;width:min(300px,calc(100% - 28px));display:flex;gap:12px;align-items:center;padding:12px 14px 10px 12px;border-radius:20px;transition:opacity .45s var(--ease),transform .5s var(--spring),border-color .4s,box-shadow .4s;animation:coachIn .7s var(--ease) both}
+@keyframes coachIn{from{opacity:0;transform:translateY(14px) scale(.97)}}
+.coach.leaving{opacity:0;transform:translateY(10px) scale(.97);pointer-events:none}
+.coach.ok{border-color:rgba(110,231,212,.6);box-shadow:0 10px 40px -12px rgba(0,0,0,.6),0 0 30px -6px rgba(110,231,212,.55)}
+.coach.swap .cb,.coach.swap .cg{opacity:0;transform:translateY(6px)}
+.cb,.cg{transition:opacity .3s var(--ease),transform .4s var(--ease)}
+.cb{min-width:0;flex:1}
+.cg{flex:none;width:58px;height:58px;border-radius:16px;background:rgba(255,255,255,.06);border:1px solid var(--line);display:grid;place-items:center;color:var(--ink)}
+.cg svg{width:46px;height:46px;overflow:visible}
+.ct{font-size:14px;font-weight:600;letter-spacing:-.005em;line-height:1.25}
+.cs{font-size:12px;color:var(--ink2);margin-top:3px;line-height:1.35}
+.ctip{font-size:12px;color:#ffe3b8;line-height:1.35;max-height:0;opacity:0;overflow:hidden;transition:max-height .5s var(--ease),opacity .5s,margin .5s}
+.ctip.on{max-height:60px;opacity:1;margin-top:6px}
+.cf{display:flex;align-items:center;gap:10px;margin-top:8px}
+.cd{display:flex;gap:5px;flex:1}
+.cd i{width:6px;height:6px;border-radius:50%;background:rgba(255,255,255,.18);transition:background .4s,transform .4s var(--spring),width .4s var(--ease)}
+.cd i.cur{background:#fff;width:16px;border-radius:4px}
+.cd i.done{background:var(--a3)}
+.cskip,.cgo,.linkbtn{font-size:12px;color:var(--ink2);padding:3px 10px;border-radius:99px;border:1px solid var(--line);transition:.25s}
+.cskip:hover,.cgo:hover,.linkbtn:hover{color:var(--ink);background:rgba(255,255,255,.1)}
+.cgo{margin-left:auto;color:#0b0b14;background:var(--accent);border-color:transparent;font-weight:600}
+.cgo:hover{color:#0b0b14;filter:brightness(1.08)}
+.linkbtn{padding:4px 12px}
+.coach.ready .cg{background:rgba(110,231,212,.12);border-color:rgba(110,231,212,.4)}
+/* glyph animation */
+.cg svg *{fill:none;stroke:currentColor;stroke-width:2.2;stroke-linecap:round;stroke-linejoin:round}
+.cg .hd{fill:rgba(255,255,255,.1);stroke-width:1.8}
+.cg .pulse{stroke:var(--a1);opacity:0;animation:cpulse 1.8s var(--ease) infinite}
+@keyframes cpulse{0%{opacity:.9;transform:scale(.5)}100%{opacity:0;transform:scale(2.2)}}
+.cg .pulse,.cg .hold{transform-box:fill-box;transform-origin:center}
+.g-raise{animation:craise 2.2s var(--ease) infinite}
+@keyframes craise{0%{transform:translateY(14px);opacity:0}35%,80%{transform:none;opacity:1}100%{opacity:0}}
+.cg .dot{fill:var(--a2);stroke:none;animation:cpinch 1.9s var(--ease) infinite}
+.cg .dot.b{fill:var(--a1);animation-name:cpinchb}
+@keyframes cpinch{0%,15%{transform:translate(0,0)}45%,100%{transform:translate(12px,-7px)}}
+@keyframes cpinchb{0%,15%{transform:translate(0,0)}45%,100%{transform:translate(-12px,7px)}}
+.cg .hold{stroke:var(--a3);stroke-dasharray:1;stroke-dashoffset:1;transform:rotate(-90deg);animation:chold 2.4s linear infinite}
+@keyframes chold{0%,25%{stroke-dashoffset:1}85%,100%{stroke-dashoffset:0}}
+.g-swipe{animation:cswipe 1.8s var(--ease) infinite}
+@keyframes cswipe{0%{transform:translateX(-14px) rotate(-8deg);opacity:0}25%{opacity:1}70%{transform:translateX(14px) rotate(8deg);opacity:1}100%{transform:translateX(18px) rotate(8deg);opacity:0}}
+.cg .trail{stroke:var(--a1);stroke-width:1.6;opacity:.45;stroke-dasharray:3 4}
+.cg .ink{stroke:var(--a2);filter:drop-shadow(0 0 4px var(--a2));stroke-dasharray:1;stroke-dashoffset:1;animation:cink 2.2s var(--ease) infinite}
+@keyframes cink{0%{stroke-dashoffset:1;opacity:1}65%{stroke-dashoffset:0;opacity:1}100%{stroke-dashoffset:0;opacity:0}}
+.cg .tip{fill:#fff;stroke:none;offset-path:path('M10 44c8-22 14 6 22-12s14 8 22-10');animation:ctip 2.2s var(--ease) infinite}
+@keyframes ctip{0%{offset-distance:0%;opacity:1}65%{offset-distance:100%;opacity:1}100%{offset-distance:100%;opacity:0}}
+.g-still{animation:cstill 2.4s ease-in-out infinite}
+@keyframes cstill{0%,100%{transform:translateX(-2px)}50%{transform:translateX(2px)}}
+.fist .fistb,.cg.fist .fistb{fill:rgba(255,255,255,.12)}
+.cg.fist svg{animation:cfist 2.4s var(--ease) infinite}
+@keyframes cfist{0%,20%{transform:scale(1.12)}40%,100%{transform:scale(1)}}
+.cg .okc{stroke:var(--a3);opacity:.5}
+.cg .okp{stroke:var(--a3);stroke-width:3;stroke-dasharray:1;stroke-dashoffset:1;animation:cok .8s .1s var(--ease) forwards}
+@keyframes cok{to{stroke-dashoffset:0}}
+/* point at the buttons in the "ready" moment */
+.coach-spot{animation:spot 1.6s var(--ease) infinite;position:relative}
+@keyframes spot{0%{box-shadow:0 0 0 0 rgba(139,141,255,.8)}70%,100%{box-shadow:0 0 0 14px rgba(139,141,255,0)}}
+@media (max-width:760px){.coach{bottom:48px;width:calc(100% - 20px);left:10px}.cg{width:48px;height:48px}.cg svg{width:38px;height:38px}}

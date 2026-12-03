@@ -3,6 +3,7 @@ import { createEngine } from '../studio/engine/engine.js';
 import { dock as ALL_TOOLS, chain as ALL_CHAIN, CHAIN_ORDER } from '../studio/tools/index.js';
 import { createHandsFx } from '../studio/ui/hands-fx.js';
 import { $, $$, h, clamp, store } from '../studio/ui/kit.js';
+import { createCoach } from './coach.js';
 
 // Live roster. Extend later with 'clone', 'portal', 'erase', 'weather', 'timewarp', 'lens'.
 const LIVE_ORDER = ['light', 'neon', 'freeze', 'clone', 'portal', 'erase', 'weather', 'timewarp', 'lens'];
@@ -15,6 +16,7 @@ const mods = LIVE_ORDER.map((id) => ALL_TOOLS.find((m) => m.id === id)).filter(B
 const chain = ALL_CHAIN.filter((m) => LIVE_ORDER.includes(m.id));
 const insts = new Map();
 let engine = null, activeId = null, started = false;
+let coach = null;
 let outWin = null, mirrorOut = !!store.get('live.mirror', false);
 
 const nice = (m) => LIVE_NAMES[m.id] || m.name;
@@ -54,8 +56,17 @@ async function start() {
   }
   setProgress(.97, 'Loading models');
   enter();
-  engine.ready.then(() => { document.body.dataset.models = '1'; });
+  engine.ready.then(() => { document.body.dataset.models = '1'; }).catch(() => {});
+  initCoach();
 }
+
+// first-call gesture tutorial (private preview only, DOM only)
+function initCoach() {
+  if (!coach) coach = createCoach({ engine, setTool: (id) => setTool(id), toolIds: mods.map((m) => m.id), host: $('#stage'), focusEls: [$('#outBtn'), $('#helpBtn')] });
+  let seen = false; try { seen = !!store.get('live.coached', false); } catch {}
+  if (!seen && !Q.has('nocoach')) setTimeout(() => coach.start(), 1400);
+}
+function replayCoach() { settings.hidden = true; help.hidden = true; if (coach) coach.start(); }
 
 function enter() {
   started = true;
@@ -208,6 +219,7 @@ function toggle(el, other) { other.hidden = true; el.hidden = !el.hidden; }
 $('#setBtn').onclick = () => toggle(settings, help);
 $('#helpBtn').onclick = () => toggle(help, settings);
 addEventListener('pointerdown', (e) => { if (!e.target.closest('.sheet, #setBtn, #helpBtn')) { settings.hidden = true; help.hidden = true; } });
+$('#coachBtn').onclick = replayCoach; $('#coachBtn2').onclick = replayCoach;
 $('#resetBtn').onclick = () => { engine.resetAll(); toast('Everything cleared'); };
 const mirrorChk = $('#mirrorChk'); mirrorChk.checked = mirrorOut;
 mirrorChk.onchange = () => { mirrorOut = mirrorChk.checked; store.set('live.mirror', mirrorOut); if (engine) engine.outputStream({ fps: 30, mirrored: mirrorOut }); };
